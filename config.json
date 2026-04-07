@@ -1,0 +1,30 @@
+{
+  "baseUrl": "https://community.preciousplastic.com",
+  "loginUrl": "https://community.preciousplastic.com/sign-in",
+  "sessionFile": "./profiles/session.json",
+  "waitFor": "body",
+  "darkMode": false,
+  "routes": [
+    { "path": "/news",      "label": "News" },
+    { "path": "/academy",   "label": "Academy" },
+    { "path": "/map",       "label": "Map" },
+    { "path": "/library",   "label": "Library" },
+    { "path": "/research",  "label": "Research" },
+    { "path": "/questions", "label": "Questions" },
+    { "path": "/settings",  "label": "Settings" }
+  ],
+  "targetSelectors": [
+    "h1", "h2", "h3", "h4", "h5", "h6",
+    "p", "a", "button", "input", "select", "textarea",
+    "nav", "header", "footer", "aside",
+    "[role='dialog']", "[role='alertdialog']",
+    "[role='card']", "[role='tooltip']", "[role='badge']",
+    "table", "th", "td",
+    "img", "svg",
+    "[class*='card']", "[class*='badge']", "[class*='tag']",
+    "[class*='btn']", "[class*='button']",
+    "[class*='modal']", "[class*='sidebar']",
+    "[class*='toast']", "[class*='alert']",
+    "[class*='chip']", "[class*='pill']"
+  ]
+}
