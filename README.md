@@ -17,6 +17,28 @@ cp .env.example .env   # fill in your credentials (optional, for auto-fill)
 
 ---
 
+## File structure
+
+```
+token-scraper/
+├── .env                  ← credentials (gitignored)
+├── scraper/
+│   ├── login.js          ← one-time auth session saver
+│   ├── scrape.js         ← main scraping logic
+│   ├── normalize.js      ← token deduplication + naming
+│   └── export.js         ← output formatters
+├── profiles/             ← saved browser sessions (gitignored)
+├── output/
+│   ├── tokens.json       ← W3C format
+│   ├── tokens.css        ← CSS custom properties
+│   ├── tokens-figma.json ← Tokens Studio format
+│   └── design-system.md  ← Claude reference doc
+└── package.json
+
+```
+
+---
+
 ## Workflow
 
 ### 1. Login (once)
