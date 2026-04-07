@@ -1,16 +1,17 @@
 /**
  * export.js
  * Reads output/tokens.raw.json, normalizes it, and writes:
- *   - output/tokens.json          W3C Design Token format
- *   - output/tokens-figma.json    Tokens Studio (Figma plugin) format
- *   - output/tokens.css           CSS custom properties
- *   - output/design-system.md     Claude reference document
+ *   - output/tokens.json           W3C Design Token format
+ *   - output/tokens-figma.json     Tokens Studio v2 (Figma plugin) format
+ *   - output/tokens.css            CSS custom properties
+ *   - output/design-system.md      Claude reference document
+ *   - output/report.html           Visual token report with usage context
  *
  * Usage:
  *   node scraper/export.js
  */
 
-import { readFileSync, writeFileSync, existsSync } from 'fs';
+import { readFileSync, writeFileSync, existsSync, readdirSync } from 'fs';
 import {
   clusterColors,
   nameColors,
@@ -32,12 +33,8 @@ function save(path, content) {
   ok(`Saved → ${path}`);
 }
 
-// ─── W3C token format builder ─────────────────────────────────────────────────
+// ─── W3C token format ─────────────────────────────────────────────────────────
 
-/**
- * Converts flat dot-notation keys into a nested object.
- * "color.brand.primary" → { color: { brand: { primary: { ... } } } }
- */
 function buildW3C(flatTokens) {
   const out = {};
   for (const [path, token] of Object.entries(flatTokens)) {
@@ -47,76 +44,695 @@ function buildW3C(flatTokens) {
       node[parts[i]] = node[parts[i]] ?? {};
       node = node[parts[i]];
     }
-    // Strip internal props (prefixed with _)
     const clean = Object.fromEntries(Object.entries(token).filter(([k]) => !k.startsWith('_')));
     node[parts.at(-1)] = clean;
   }
   return out;
 }
 
-// ─── Tokens Studio (Figma) format ────────────────────────────────────────────
+// ─── Tokens Studio v2 format ──────────────────────────────────────────────────
+//
+// Tokens Studio expects:
+// {
+//   "$metadata": { "tokenSetOrder": ["global"] },
+//   "$themes": [],
+//   "global": {
+//     "color": {
+//       "brand": {
+//         "primary": { "value": "#...", "type": "color" }
+//       }
+//     }
+//   }
+// }
+//
+// Rules:
+// - Keys are NESTED (not flat dot-notation)
+// - "value" not "$value", "type" not "$type"
+// - Allowed types: color, sizing, spacing, borderRadius, borderWidth,
+//   boxShadow, fontFamilies, fontWeights, fontSizes, lineHeights,
+//   letterSpacing, opacity, other
+
+const TS_TYPE_MAP = {
+  color:        'color',
+  sizing:       'sizing',
+  dimension:    'sizing',
+  spacing:      'spacing',
+  borderRadius: 'borderRadius',
+  boxShadow:    'boxShadow',
+  fontFamilies: 'fontFamilies',
+  fontWeights:  'fontWeights',
+  fontSizes:    'fontSizes',
+  lineHeights:  'lineHeights',
+  letterSpacing:'letterSpacing',
+  opacity:      'opacity',
+  number:       'other',
+  other:        'other',
+};
+
+function buildFigma(flatTokens) {
+  // Build nested structure
+  const global = {};
+
+  for (const [path, token] of Object.entries(flatTokens)) {
+    // Skip internal/supplementary cssVar tokens — they add noise
+    if (path.startsWith('cssVar.')) continue;
+    // Skip tokens with no clean value
+    if (!token.$value) continue;
+
+    const parts = path.split('.');
+    let node = global;
+    for (let i = 0; i < parts.length - 1; i++) {
+      node[parts[i]] = node[parts[i]] ?? {};
+      node = node[parts[i]];
+    }
+
+    const tsType = TS_TYPE_MAP[token.$type] ?? 'other';
+
+    // boxShadow needs a structured value, not a raw CSS string
+    let value = token.$value;
+    if (tsType === 'boxShadow') {
+      value = parseShadowForTS(token.$value);
+    }
+
+    node[parts.at(-1)] = { value, type: tsType };
+  }
+
+  return {
+    $metadata:  { tokenSetOrder: ['global'] },
+    $themes:    [],
+    global,
+  };
+}
 
 /**
- * Tokens Studio expects a slightly different shape:
- * { global: { "color.brand.primary": { value: "#...", type: "color" } } }
+ * Tokens Studio boxShadow needs a structured object:
+ * { x, y, blur, spread, color, type }
+ * We parse the CSS box-shadow string as best we can.
  */
-function buildFigma(flatTokens) {
-  const global = {};
-  for (const [path, token] of Object.entries(flatTokens)) {
-    const clean = {
-      value: token.$value,
-      type:  token.$type,
-    };
-    global[path] = clean;
-  }
-  return { global };
+function parseShadowForTS(cssValue) {
+  // Simple single-shadow parser — handles: "0px 4px 8px 0px rgba(0,0,0,0.12)"
+  const parts = cssValue.split(/\s+/);
+  const colorMatch = cssValue.match(/rgba?\([^)]+\)|#[0-9a-f]{3,8}/i);
+  return {
+    x:      parts[0] ?? '0',
+    y:      parts[1] ?? '0',
+    blur:   parts[2] ?? '0',
+    spread: parts[3] ?? '0',
+    color:  colorMatch ? colorMatch[0] : '#00000020',
+    type:   'dropShadow',
+  };
 }
 
 // ─── CSS custom properties ────────────────────────────────────────────────────
 
-function buildCSS(flatTokens) {
+function buildCSS(flatTokens, sourceUrl) {
+  const allowed = ['color', 'sizing', 'dimension', 'spacing', 'borderRadius', 'fontFamilies', 'fontSizes', 'fontWeights', 'lineHeights', 'letterSpacing', 'other'];
   const vars = Object.entries(flatTokens)
-    .filter(([, t]) => !t.$type || ['color', 'dimension', 'number', 'fontWeight', 'fontFamily'].includes(t.$type))
-    .map(([path, token]) => {
-      const varName = '--' + path.replace(/\./g, '-');
-      return `  ${varName}: ${token.$value};`;
-    })
+    .filter(([k, t]) => !k.startsWith('cssVar.') && allowed.includes(t.$type))
+    .map(([path, token]) => `  --${path.replace(/\./g, '-')}: ${token.$value};`)
     .join('\n');
 
-  return `/* Design tokens — auto-generated by Token Scraper */\n/* Source: https://community.preciousplastic.com */\n\n:root {\n${vars}\n}\n`;
+  return `/* Design tokens — auto-generated by Token Scraper */\n/* Source: ${sourceUrl} */\n\n:root {\n${vars}\n}\n`;
 }
 
 // ─── Claude reference doc ─────────────────────────────────────────────────────
 
-function buildMarkdown(flatTokens, meta = {}) {
-  const colors     = Object.entries(flatTokens).filter(([k]) => k.startsWith('color.') && !k.startsWith('color.neutral'));
-  const neutrals   = Object.entries(flatTokens).filter(([k]) => k.startsWith('color.neutral'));
-  const typography = Object.entries(flatTokens).filter(([k]) => k.startsWith('typography.'));
-  const spacing    = Object.entries(flatTokens).filter(([k]) => k.startsWith('spacing.'));
-  const radii      = Object.entries(flatTokens).filter(([k]) => k.startsWith('borderRadius.'));
-  const shadows    = Object.entries(flatTokens).filter(([k]) => k.startsWith('shadow.'));
-  const cssVars    = Object.entries(flatTokens).filter(([k]) => k.startsWith('cssVar.'));
+function buildMarkdown(flatTokens, sourceUrl) {
+  const config  = JSON.parse(readFileSync('./config.json', 'utf8'));
+  const colors  = Object.entries(flatTokens).filter(([k]) => k.startsWith('color.') && !k.startsWith('color.neutral'));
+  const neutrals= Object.entries(flatTokens).filter(([k]) => k.startsWith('color.neutral'));
+  const typo    = Object.entries(flatTokens).filter(([k]) => k.startsWith('typography.'));
+  const spacing = Object.entries(flatTokens).filter(([k]) => k.startsWith('spacing.'));
+  const radii   = Object.entries(flatTokens).filter(([k]) => k.startsWith('borderRadius.'));
+  const shadows = Object.entries(flatTokens).filter(([k]) => k.startsWith('shadow.'));
 
-  const row = ([k, t]) => `| \`${k}\` | \`${t.$value}\` |`;
+  const row = ([k, t]) => {
+    const routes = t._routes?.join(', ') ?? '—';
+    return `| \`${k}\` | \`${t.$value}\` | ${routes} |`;
+  };
 
-  const section = (title, rows) =>
-    rows.length ? `\n## ${title}\n\n| Token | Value |\n|---|---|\n${rows.map(row).join('\n')}\n` : '';
+  const section = (title, rows) => rows.length
+    ? `\n## ${title}\n\n| Token | Value | Seen on |\n|---|---|---|\n${rows.map(row).join('\n')}\n`
+    : '';
 
-  return `# Precious Plastic Community — Design System Reference
+  return `# Design System Reference
 > Auto-generated by Token Scraper on ${new Date().toISOString().split('T')[0]}
-> Source: https://community.preciousplastic.com
+> Source: ${sourceUrl}
+> Routes scraped: ${config.routes.map(r => r.label).join(', ')}
 
 Use this document as context when designing pages or components for this platform.
-${section('Brand Colors', colors)}
+${section('Brand & Action Colors', colors)}
 ${section('Neutral / Grays', neutrals)}
-${section('Typography', typography)}
+${section('Typography', typo)}
 ${section('Spacing Scale', spacing)}
 ${section('Border Radius', radii)}
 ${section('Shadows', shadows)}
-${cssVars.length ? section('CSS Variables (from source)', cssVars.slice(0, 40)) : ''}
 ---
-*Token count: ${Object.keys(flatTokens).length} tokens across all categories.*
+*${Object.keys(flatTokens).length} tokens total.*
 `;
+}
+
+// ─── Visual HTML Report ───────────────────────────────────────────────────────
+
+function buildReport(flatTokens, sourceUrl) {
+  const config      = JSON.parse(readFileSync('./config.json', 'utf8'));
+  const routeLabels = config.routes.map(r => r.label);
+
+  // Find screenshot files
+  const screenshots = {};
+  try {
+    const files = readdirSync('./output');
+    for (const f of files) {
+      if (f.startsWith('screenshot-') && f.endsWith('.png')) {
+        const label = f.replace('screenshot-', '').replace('.png', '');
+        screenshots[label] = f;
+      }
+    }
+  } catch {}
+
+  // Separate token categories
+  const byCategory = {
+    'Brand Colors':    Object.entries(flatTokens).filter(([k]) => k.startsWith('color.brand') || k.startsWith('color.action')),
+    'Neutral Colors':  Object.entries(flatTokens).filter(([k]) => k.startsWith('color.neutral')),
+    'Typography':      Object.entries(flatTokens).filter(([k]) => k.startsWith('typography.')),
+    'Spacing':         Object.entries(flatTokens).filter(([k]) => k.startsWith('spacing.')),
+    'Border Radius':   Object.entries(flatTokens).filter(([k]) => k.startsWith('borderRadius.')),
+    'Shadows':         Object.entries(flatTokens).filter(([k]) => k.startsWith('shadow.')),
+  };
+
+  // ── Color swatch card ──────────────────────────────────────────────────────
+  function colorCard([name, token]) {
+    const usages  = token._usages ?? [];
+    const routes  = token._routes ?? [];
+    const isLight = isLightColor(token.$value);
+
+    const usageRows = usages.slice(0, 6).map(u =>
+      `<div class="usage-row">
+        <span class="usage-tag">${u.tag ?? ''}</span>
+        <span class="usage-prop">${u.prop ?? ''}</span>
+        <span class="usage-route">${u.routeLabel ?? ''}</span>
+       </div>`
+    ).join('');
+
+    const routePills = routes.map(r =>
+      `<span class="route-pill">${r}</span>`
+    ).join('');
+
+    return `
+    <div class="token-card color-card" data-routes="${routes.join(',')}" data-category="color">
+      <div class="swatch" style="background:${token.$value}">
+        <span class="swatch-hex" style="color:${isLight ? '#111' : '#fff'}">${token.$value}</span>
+      </div>
+      <div class="card-body">
+        <div class="token-name">${name}</div>
+        <div class="token-value">${token.$value}</div>
+        <div class="route-pills">${routePills}</div>
+        <div class="usage-list">${usageRows}</div>
+      </div>
+    </div>`;
+  }
+
+  // ── Typography card ────────────────────────────────────────────────────────
+  function typoCard([name, token]) {
+    const routes   = token._routes ?? [];
+    const routePills = routes.map(r => `<span class="route-pill">${r}</span>`).join('');
+    const usages   = (token._usages ?? []).slice(0, 4).map(u =>
+      `<span class="usage-tag">${u.tag ?? ''}</span>`
+    ).join('');
+
+    // Render a live preview for font properties
+    let preview = '';
+    if (name.includes('fontSize')) {
+      preview = `<div class="typo-preview" style="font-size:${token.$value};line-height:1.2">Aa</div>`;
+    } else if (name.includes('fontFamily')) {
+      preview = `<div class="typo-preview" style="font-family:${token.$value};font-size:20px">Aa — ${token.$value.split(',')[0]}</div>`;
+    } else if (name.includes('fontWeight')) {
+      preview = `<div class="typo-preview" style="font-weight:${token.$value};font-size:20px">Aa</div>`;
+    } else if (name.includes('lineHeight')) {
+      preview = `<div class="typo-preview" style="font-size:13px;line-height:${token.$value};background:rgba(99,102,241,0.08);padding:4px 8px;border-radius:4px">Line height<br>preview</div>`;
+    }
+
+    return `
+    <div class="token-card typo-card" data-routes="${routes.join(',')}" data-category="typography">
+      ${preview}
+      <div class="card-body">
+        <div class="token-name">${name}</div>
+        <div class="token-value">${token.$value}</div>
+        <div class="route-pills">${routePills}</div>
+        <div class="usage-tags">${usages}</div>
+      </div>
+    </div>`;
+  }
+
+  // ── Spacing card ───────────────────────────────────────────────────────────
+  function spacingCard([name, token]) {
+    const px     = parseFloat(token.$value);
+    const routes = token._routes ?? [];
+    const routePills = routes.map(r => `<span class="route-pill">${r}</span>`).join('');
+    const usages = (token._usages ?? []).slice(0, 4).map(u =>
+      `<div class="usage-row"><span class="usage-prop">${u.prop ?? ''}</span><span class="usage-tag">${u.tag ?? ''}</span></div>`
+    ).join('');
+
+    return `
+    <div class="token-card spacing-card" data-routes="${routes.join(',')}" data-category="spacing">
+      <div class="spacing-bar-wrap">
+        <div class="spacing-bar" style="width:${Math.min(px * 2, 200)}px;height:${Math.min(px * 2, 40)}px"></div>
+        <span class="spacing-label">${token.$value}</span>
+      </div>
+      <div class="card-body">
+        <div class="token-name">${name}</div>
+        <div class="route-pills">${routePills}</div>
+        <div class="usage-list">${usages}</div>
+      </div>
+    </div>`;
+  }
+
+  // ── Radius card ────────────────────────────────────────────────────────────
+  function radiusCard([name, token]) {
+    const routes = token._routes ?? [];
+    const routePills = routes.map(r => `<span class="route-pill">${r}</span>`).join('');
+    const val = token.$value === '9999px' || token.$value === '50%' ? '50%' : token.$value;
+
+    return `
+    <div class="token-card radius-card" data-routes="${routes.join(',')}" data-category="radius">
+      <div class="radius-preview">
+        <div class="radius-box" style="border-radius:${val}"></div>
+      </div>
+      <div class="card-body">
+        <div class="token-name">${name}</div>
+        <div class="token-value">${token.$value}</div>
+        <div class="route-pills">${routePills}</div>
+      </div>
+    </div>`;
+  }
+
+  // ── Shadow card ────────────────────────────────────────────────────────────
+  function shadowCard([name, token]) {
+    const routes = token._routes ?? [];
+    const routePills = routes.map(r => `<span class="route-pill">${r}</span>`).join('');
+
+    return `
+    <div class="token-card shadow-card" data-routes="${routes.join(',')}" data-category="shadow">
+      <div class="shadow-preview">
+        <div class="shadow-box" style="box-shadow:${token.$value}"></div>
+      </div>
+      <div class="card-body">
+        <div class="token-name">${name}</div>
+        <div class="token-value mono">${token.$value}</div>
+        <div class="route-pills">${routePills}</div>
+      </div>
+    </div>`;
+  }
+
+  // ── Screenshot thumbnails ──────────────────────────────────────────────────
+  const screenshotSection = Object.entries(screenshots).length
+    ? `<section class="report-section" id="section-screenshots">
+        <h2>Route Screenshots</h2>
+        <div class="screenshot-grid">
+          ${Object.entries(screenshots).map(([label, file]) =>
+            `<div class="screenshot-card">
+               <img src="${file}" alt="${label}" loading="lazy" />
+               <div class="screenshot-label">${label}</div>
+             </div>`
+          ).join('')}
+        </div>
+      </section>`
+    : '';
+
+  // ── Sections ───────────────────────────────────────────────────────────────
+  function section(id, title, entries, cardFn) {
+    if (!entries.length) return '';
+    return `
+    <section class="report-section" id="section-${id}">
+      <h2>${title} <span class="count">${entries.length}</span></h2>
+      <div class="card-grid">
+        ${entries.map(cardFn).join('')}
+      </div>
+    </section>`;
+  }
+
+  // ── Route filter pills ─────────────────────────────────────────────────────
+  const filterPills = ['All', ...routeLabels].map(r =>
+    `<button class="filter-pill ${r === 'All' ? 'active' : ''}" data-route="${r}">${r}</button>`
+  ).join('');
+
+  // ── Nav links ──────────────────────────────────────────────────────────────
+  const navLinks = [
+    ['section-colors',      'Brand Colors'],
+    ['section-neutrals',    'Neutrals'],
+    ['section-typography',  'Typography'],
+    ['section-spacing',     'Spacing'],
+    ['section-radii',       'Radii'],
+    ['section-shadows',     'Shadows'],
+    ['section-screenshots', 'Screenshots'],
+  ].map(([id, label]) =>
+    `<a href="#${id}" class="nav-link">${label}</a>`
+  ).join('');
+
+  return `<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Design Token Report</title>
+  <style>
+    *, *::before, *::after { box-sizing: border-box; margin: 0; padding: 0; }
+
+    :root {
+      --bg:       #0f1117;
+      --surface:  #1a1d27;
+      --surface2: #22263a;
+      --border:   #2d3148;
+      --text:     #e2e8f0;
+      --text-muted: #7c85a2;
+      --accent:   #6366f1;
+      --accent2:  #818cf8;
+      --pill-bg:  #2d3148;
+      --radius:   10px;
+      --font:     -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif;
+      --mono:     'SF Mono', 'Fira Code', 'Cascadia Code', monospace;
+    }
+
+    body {
+      font-family: var(--font);
+      background: var(--bg);
+      color: var(--text);
+      display: grid;
+      grid-template-columns: 220px 1fr;
+      min-height: 100vh;
+    }
+
+    /* ── Sidebar ── */
+    .sidebar {
+      position: sticky;
+      top: 0;
+      height: 100vh;
+      overflow-y: auto;
+      background: var(--surface);
+      border-right: 1px solid var(--border);
+      padding: 28px 16px;
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+    }
+    .sidebar h1 {
+      font-size: 13px;
+      font-weight: 700;
+      letter-spacing: .08em;
+      text-transform: uppercase;
+      color: var(--text-muted);
+      margin-bottom: 12px;
+      padding-bottom: 12px;
+      border-bottom: 1px solid var(--border);
+    }
+    .nav-link {
+      display: block;
+      padding: 7px 12px;
+      border-radius: 7px;
+      color: var(--text-muted);
+      text-decoration: none;
+      font-size: 13px;
+      transition: background .15s, color .15s;
+    }
+    .nav-link:hover { background: var(--surface2); color: var(--text); }
+    .sidebar-meta {
+      margin-top: auto;
+      font-size: 11px;
+      color: var(--text-muted);
+      line-height: 1.6;
+      padding-top: 16px;
+      border-top: 1px solid var(--border);
+    }
+    .sidebar-meta a { color: var(--accent2); text-decoration: none; }
+
+    /* ── Main ── */
+    main {
+      padding: 40px 48px;
+      max-width: 1400px;
+    }
+
+    .page-header { margin-bottom: 32px; }
+    .page-header h1 { font-size: 26px; font-weight: 700; }
+    .page-header p  { color: var(--text-muted); font-size: 14px; margin-top: 6px; }
+
+    /* ── Filters ── */
+    .filters {
+      display: flex;
+      gap: 8px;
+      flex-wrap: wrap;
+      margin-bottom: 36px;
+      padding: 16px 20px;
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: var(--radius);
+    }
+    .filters label {
+      font-size: 12px;
+      color: var(--text-muted);
+      text-transform: uppercase;
+      letter-spacing: .06em;
+      align-self: center;
+      margin-right: 4px;
+    }
+    .filter-pill {
+      padding: 5px 14px;
+      border-radius: 20px;
+      border: 1px solid var(--border);
+      background: transparent;
+      color: var(--text-muted);
+      font-size: 12px;
+      cursor: pointer;
+      transition: all .15s;
+    }
+    .filter-pill:hover  { border-color: var(--accent); color: var(--text); }
+    .filter-pill.active { background: var(--accent); border-color: var(--accent); color: #fff; }
+
+    /* ── Sections ── */
+    .report-section { margin-bottom: 56px; scroll-margin-top: 24px; }
+    .report-section h2 {
+      font-size: 15px;
+      font-weight: 600;
+      text-transform: uppercase;
+      letter-spacing: .07em;
+      color: var(--text-muted);
+      margin-bottom: 20px;
+      display: flex;
+      align-items: center;
+      gap: 10px;
+    }
+    .count {
+      font-size: 11px;
+      background: var(--surface2);
+      border: 1px solid var(--border);
+      border-radius: 20px;
+      padding: 2px 9px;
+      color: var(--text-muted);
+      font-weight: 400;
+    }
+
+    /* ── Card grid ── */
+    .card-grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fill, minmax(220px, 1fr));
+      gap: 16px;
+    }
+    .token-card {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: var(--radius);
+      overflow: hidden;
+      transition: border-color .15s, transform .15s;
+    }
+    .token-card:hover { border-color: var(--accent); transform: translateY(-2px); }
+    .token-card.hidden { display: none; }
+
+    .card-body { padding: 12px 14px; }
+    .token-name  { font-size: 12px; font-weight: 600; color: var(--accent2); margin-bottom: 3px; word-break: break-all; }
+    .token-value { font-size: 11px; color: var(--text-muted); font-family: var(--mono); margin-bottom: 8px; }
+    .token-value.mono { font-size: 10px; word-break: break-all; }
+
+    /* Route pills */
+    .route-pills { display: flex; flex-wrap: wrap; gap: 4px; margin-bottom: 8px; }
+    .route-pill {
+      font-size: 10px;
+      padding: 2px 8px;
+      background: var(--pill-bg);
+      border-radius: 20px;
+      color: var(--text-muted);
+    }
+
+    /* Usage rows */
+    .usage-list { display: flex; flex-direction: column; gap: 3px; }
+    .usage-row  { display: flex; gap: 6px; align-items: center; font-size: 10px; }
+    .usage-tag  { color: var(--accent2); font-family: var(--mono); }
+    .usage-prop { color: var(--text-muted); }
+    .usage-route{ color: #4b5472; margin-left: auto; font-size: 9px; }
+    .usage-tags { display: flex; gap: 4px; flex-wrap: wrap; }
+
+    /* ── Color swatch ── */
+    .swatch {
+      height: 80px;
+      position: relative;
+      display: flex;
+      align-items: flex-end;
+      padding: 8px;
+    }
+    .swatch-hex { font-size: 11px; font-family: var(--mono); font-weight: 600; }
+
+    /* ── Typography ── */
+    .typo-preview {
+      padding: 16px;
+      border-bottom: 1px solid var(--border);
+      min-height: 64px;
+      display: flex;
+      align-items: center;
+      overflow: hidden;
+    }
+
+    /* ── Spacing ── */
+    .spacing-bar-wrap {
+      padding: 16px;
+      border-bottom: 1px solid var(--border);
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      min-height: 64px;
+    }
+    .spacing-bar {
+      background: var(--accent);
+      border-radius: 3px;
+      min-width: 4px;
+      min-height: 4px;
+      opacity: .7;
+    }
+    .spacing-label { font-size: 11px; font-family: var(--mono); color: var(--text-muted); }
+
+    /* ── Border radius ── */
+    .radius-preview {
+      padding: 16px;
+      border-bottom: 1px solid var(--border);
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      min-height: 72px;
+    }
+    .radius-box {
+      width: 52px;
+      height: 52px;
+      background: var(--accent);
+      opacity: .7;
+    }
+
+    /* ── Shadows ── */
+    .shadow-preview {
+      padding: 20px;
+      border-bottom: 1px solid var(--border);
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      min-height: 80px;
+      background: #fff;
+    }
+    .shadow-box {
+      width: 52px;
+      height: 52px;
+      background: #fff;
+      border-radius: 8px;
+    }
+
+    /* ── Screenshots ── */
+    .screenshot-grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fill, minmax(280px, 1fr));
+      gap: 16px;
+    }
+    .screenshot-card {
+      border: 1px solid var(--border);
+      border-radius: var(--radius);
+      overflow: hidden;
+      background: var(--surface);
+    }
+    .screenshot-card img {
+      width: 100%;
+      height: 180px;
+      object-fit: cover;
+      object-position: top;
+      display: block;
+    }
+    .screenshot-label {
+      padding: 10px 14px;
+      font-size: 12px;
+      font-weight: 600;
+      color: var(--text-muted);
+    }
+  </style>
+</head>
+<body>
+
+<nav class="sidebar">
+  <h1>Token Report</h1>
+  ${navLinks}
+  <div class="sidebar-meta">
+    Generated ${new Date().toISOString().split('T')[0]}<br>
+    <a href="${sourceUrl}" target="_blank">${sourceUrl.replace('https://', '')}</a>
+  </div>
+</nav>
+
+<main>
+  <div class="page-header">
+    <h1>Design Token Report</h1>
+    <p>Source: <a href="${sourceUrl}" style="color:var(--accent2)">${sourceUrl}</a> &nbsp;·&nbsp; ${Object.keys(flatTokens).filter(k => !k.startsWith('cssVar.')).length} tokens</p>
+  </div>
+
+  <div class="filters">
+    <label>Filter by route:</label>
+    ${filterPills}
+  </div>
+
+  ${section('colors',     'Brand Colors',   byCategory['Brand Colors'],   colorCard)}
+  ${section('neutrals',   'Neutral Colors', byCategory['Neutral Colors'], colorCard)}
+  ${section('typography', 'Typography',     byCategory['Typography'],     typoCard)}
+  ${section('spacing',    'Spacing',        byCategory['Spacing'],        spacingCard)}
+  ${section('radii',      'Border Radius',  byCategory['Border Radius'],  radiusCard)}
+  ${section('shadows',    'Shadows',        byCategory['Shadows'],        shadowCard)}
+  ${screenshotSection}
+</main>
+
+<script>
+  // ── Route filter ────────────────────────────────────────────────────────────
+  const pills = document.querySelectorAll('.filter-pill');
+  const cards = document.querySelectorAll('.token-card');
+
+  pills.forEach(pill => {
+    pill.addEventListener('click', () => {
+      pills.forEach(p => p.classList.remove('active'));
+      pill.classList.add('active');
+
+      const route = pill.dataset.route;
+      cards.forEach(card => {
+        if (route === 'All') {
+          card.classList.remove('hidden');
+        } else {
+          const cardRoutes = card.dataset.routes.split(',');
+          card.classList.toggle('hidden', !cardRoutes.includes(route));
+        }
+      });
+    });
+  });
+</script>
+</body>
+</html>`;
+}
+
+// ─── Color lightness helper ───────────────────────────────────────────────────
+
+function isLightColor(hex) {
+  const m = hex.match(/^#([0-9a-f]{6})/i);
+  if (!m) return false;
+  const r = parseInt(m[1].slice(0, 2), 16);
+  const g = parseInt(m[1].slice(2, 4), 16);
+  const b = parseInt(m[1].slice(4, 6), 16);
+  return (r * 0.299 + g * 0.587 + b * 0.114) > 160;
 }
 
 // ─── Main ─────────────────────────────────────────────────────────────────────
@@ -129,39 +745,35 @@ async function exportTokens() {
     process.exit(1);
   }
 
+  const config  = JSON.parse(readFileSync('./config.json', 'utf8'));
+  const sourceUrl = config.baseUrl;
+
   log('Reading raw token pool…');
   const raw = JSON.parse(readFileSync(rawPath, 'utf8'));
 
   log('Normalizing tokens…');
 
-  // Colors
-  const clusters    = clusterColors(raw.colors);
-  const colorTokens = nameColors(clusters);
+  const clusters        = clusterColors(raw.colors);
+  const colorTokens     = nameColors(clusters);
   info(`Color clusters: ${clusters.length} → ${Object.keys(colorTokens).length} named tokens`);
 
-  // Typography
   const typographyTokens = normalizeTypography(raw);
   info(`Typography tokens: ${Object.keys(typographyTokens).length}`);
 
-  // Spacing
-  const spacingTokens = normalizeSpacing(raw.spacings);
+  const spacingTokens    = normalizeSpacing(raw.spacings);
   info(`Spacing steps: ${Object.keys(spacingTokens).length}`);
 
-  // Border radius
-  const radiiTokens = normalizeRadii(raw.radii);
+  const radiiTokens      = normalizeRadii(raw.radii);
   info(`Radii: ${Object.keys(radiiTokens).length}`);
 
-  // Shadows
-  const shadowTokens = normalizeShadows(raw.shadows);
+  const shadowTokens     = normalizeShadows(raw.shadows);
   info(`Shadows: ${Object.keys(shadowTokens).length}`);
 
-  // CSS vars (from source — highest fidelity)
-  const cssVarTokens = normalizeCssVars(raw.cssVars);
+  const cssVarTokens     = normalizeCssVars(raw.cssVars);
   info(`CSS vars from source: ${Object.keys(cssVarTokens).length}`);
 
-  // Merge — CSS vars take lowest priority (supplementary)
   const flatTokens = {
-    ...cssVarTokens,    // supplementary
+    ...cssVarTokens,
     ...colorTokens,
     ...typographyTokens,
     ...spacingTokens,
@@ -171,30 +783,25 @@ async function exportTokens() {
 
   log('Writing output files…');
 
-  // W3C JSON
-  save('./output/tokens.json', JSON.stringify(buildW3C(flatTokens), null, 2));
-
-  // Tokens Studio / Figma
+  save('./output/tokens.json',       JSON.stringify(buildW3C(flatTokens), null, 2));
   save('./output/tokens-figma.json', JSON.stringify(buildFigma(flatTokens), null, 2));
-
-  // CSS
-  save('./output/tokens.css', buildCSS(flatTokens));
-
-  // Claude reference
-  save('./output/design-system.md', buildMarkdown(flatTokens));
+  save('./output/tokens.css',        buildCSS(flatTokens, sourceUrl));
+  save('./output/design-system.md',  buildMarkdown(flatTokens, sourceUrl));
+  save('./output/report.html',       buildReport(flatTokens, sourceUrl));
 
   log('All exports complete!');
   info(`Total tokens: ${Object.keys(flatTokens).length}`);
   console.log(`
-  ┌─────────────────────────────────────────────────────┐
-  │  Next steps:                                        │
-  │                                                     │
-  │  Figma  → Install "Tokens Studio" plugin            │
-  │           Import output/tokens-figma.json           │
-  │                                                     │
-  │  Claude → Attach output/design-system.md as context │
-  │           when asking for page designs              │
-  └─────────────────────────────────────────────────────┘
+  ┌──────────────────────────────────────────────────────────┐
+  │  Next steps:                                             │
+  │                                                          │
+  │  Report  → open output/report.html in your browser      │
+  │                                                          │
+  │  Figma   → Install "Tokens Studio" plugin               │
+  │            Load from file → output/tokens-figma.json    │
+  │                                                          │
+  │  Claude  → Attach output/design-system.md as context    │
+  └──────────────────────────────────────────────────────────┘
 `);
 }
 

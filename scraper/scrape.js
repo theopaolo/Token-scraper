@@ -4,6 +4,9 @@
  * extracts computed design tokens from the DOM, and writes
  * a raw token pool to output/tokens.raw.json.
  *
+ * Each token value is tagged with { route, label, selector, tag, classes }
+ * so the report can show exactly where each token was found.
+ *
  * Usage:
  *   node scraper/scrape.js
  */
@@ -33,25 +36,25 @@ function checkSession() {
 /**
  * This function is serialised and executed inside the page context.
  * It must be self-contained (no imports).
+ * routeMeta is passed in as a plain object { path, label }.
  */
-function extractTokensFromPage(selectors) {
-  const seen = new Set();
+function extractTokensFromPage(selectors, routeMeta) {
   const pool = {
-    colors:       [],
-    fontFamilies: [],
-    fontSizes:    [],
-    fontWeights:  [],
-    lineHeights:  [],
+    colors:        [],
+    fontFamilies:  [],
+    fontSizes:     [],
+    fontWeights:   [],
+    lineHeights:   [],
     letterSpacings:[],
-    spacings:     [],
-    radii:        [],
-    shadows:      [],
-    zIndices:     [],
-    transitions:  [],
-    cssVars:      [],
+    spacings:      [],
+    radii:         [],
+    shadows:       [],
+    zIndices:      [],
+    transitions:   [],
+    cssVars:       [],
   };
 
-  // ── CSS custom properties (already tokenised!) ─────────────────────────────
+  // ── CSS custom properties ──────────────────────────────────────────────────
   for (const sheet of document.styleSheets) {
     try {
       for (const rule of sheet.cssRules) {
@@ -59,17 +62,13 @@ function extractTokensFromPage(selectors) {
           for (const prop of rule.style) {
             if (prop.startsWith('--')) {
               const val = rule.style.getPropertyValue(prop).trim();
-              if (val) pool.cssVars.push({ name: prop, value: val });
+              if (val) pool.cssVars.push({ name: prop, value: val, route: routeMeta.path, routeLabel: routeMeta.label });
             }
           }
         }
       }
     } catch { /* cross-origin sheets */ }
   }
-
-  // Also grab vars from :root inline
-  const rootStyle = getComputedStyle(document.documentElement);
-  // (covered by the loop above in most cases)
 
   // ── Computed styles per element ────────────────────────────────────────────
   const props = [
@@ -81,10 +80,9 @@ function extractTokensFromPage(selectors) {
     'padding-top', 'padding-right', 'padding-bottom', 'padding-left',
     'margin-top', 'margin-right', 'margin-bottom', 'margin-left',
     'gap', 'row-gap', 'column-gap',
-    'border-radius', 'border-top-left-radius',
-    'border-top-right-radius', 'border-bottom-left-radius', 'border-bottom-right-radius',
+    'border-radius',
     'z-index',
-    'transition', 'animation',
+    'transition',
   ];
 
   const colorProps = new Set([
@@ -102,11 +100,17 @@ function extractTokensFromPage(selectors) {
     return val;
   }
 
-  function addUnique(arr, val) {
-    if (val && !seen.has(arr + '|' + val)) {
-      seen.add(arr + '|' + val);
-      arr.push(val);
-    }
+  // Build a short human-readable label for an element
+  function elementLabel(el) {
+    const tag = el.tagName.toLowerCase();
+    const id  = el.id ? `#${el.id}` : '';
+    // Take first 2 meaningful classes (skip utility noise like 'sc-xxx')
+    const classes = [...el.classList]
+      .filter(c => c.length > 2 && !c.match(/^(sc-|css-|js-)/))
+      .slice(0, 2)
+      .map(c => `.${c}`)
+      .join('');
+    return `${tag}${id}${classes}`;
   }
 
   for (const selector of selectors) {
@@ -114,47 +118,43 @@ function extractTokensFromPage(selectors) {
     try { elements = document.querySelectorAll(selector); } catch { continue; }
 
     for (const el of elements) {
-      const style = getComputedStyle(el);
-      const tag   = el.tagName.toLowerCase();
-      const cls   = [...el.classList].join(' ');
+      const style   = getComputedStyle(el);
+      const tag     = el.tagName.toLowerCase();
+      const cls     = [...el.classList].join(' ');
+      const label   = elementLabel(el);
+      const context = { route: routeMeta.path, routeLabel: routeMeta.label, selector, tag, cls, label };
 
       for (const prop of props) {
         const val = style.getPropertyValue(prop).trim();
-        if (!val || val === 'none' || val === 'normal' || val === 'auto') continue;
+        if (!val || val === 'none' || val === 'normal' || val === 'auto' || val === '0px') continue;
 
-        // Colors
         if (colorProps.has(prop)) {
           const c = parseColor(val);
-          if (c) pool.colors.push({ value: c, prop, tag, cls });
+          if (c) pool.colors.push({ value: c, prop, ...context });
         }
 
-        // Spacing
         if (spacingProps.has(prop)) {
-          if (val !== '0px') pool.spacings.push({ value: val, prop, tag });
+          pool.spacings.push({ value: val, prop, ...context });
         }
 
-        // Typography
-        if (prop === 'font-family')   pool.fontFamilies.push({ value: val, tag });
-        if (prop === 'font-size')     pool.fontSizes.push({ value: val, tag });
-        if (prop === 'font-weight')   pool.fontWeights.push({ value: val, tag });
-        if (prop === 'line-height')   pool.lineHeights.push({ value: val, tag });
-        if (prop === 'letter-spacing' && val !== '0px') pool.letterSpacings.push({ value: val, tag });
+        if (prop === 'font-family')    pool.fontFamilies.push({ value: val, ...context });
+        if (prop === 'font-size')      pool.fontSizes.push({ value: val, ...context });
+        if (prop === 'font-weight')    pool.fontWeights.push({ value: val, ...context });
+        if (prop === 'line-height')    pool.lineHeights.push({ value: val, ...context });
+        if (prop === 'letter-spacing') pool.letterSpacings.push({ value: val, ...context });
+        if (prop === 'border-radius')  pool.radii.push({ value: val, ...context });
 
-        // Border radius
-        if (prop === 'border-radius') pool.radii.push({ value: val, tag, cls });
-
-        // Shadows
         if (prop === 'box-shadow' || prop === 'text-shadow') {
-          pool.shadows.push({ value: val, prop, tag });
+          pool.shadows.push({ value: val, prop, ...context });
         }
 
-        // Z-index
         if (prop === 'z-index' && val !== 'auto') {
-          pool.zIndices.push({ value: val, tag, cls });
+          pool.zIndices.push({ value: val, ...context });
         }
 
-        // Transitions
-        if (prop === 'transition') pool.transitions.push({ value: val, tag });
+        if (prop === 'transition') {
+          pool.transitions.push({ value: val, ...context });
+        }
       }
     }
   }
@@ -192,10 +192,15 @@ function mergePools(pools) {
     }
   }
 
-  // Deduplicate CSS vars by name (keep last value)
+  // Deduplicate CSS vars by name (keep last value, preserve route info)
   const varMap = {};
-  for (const v of merged.cssVars) varMap[v.name] = v.value;
-  merged.cssVars = Object.entries(varMap).map(([name, value]) => ({ name, value }));
+  for (const v of merged.cssVars) {
+    if (!varMap[v.name]) varMap[v.name] = { ...v, routes: [] };
+    if (!varMap[v.name].routes.includes(v.routeLabel)) {
+      varMap[v.name].routes.push(v.routeLabel);
+    }
+  }
+  merged.cssVars = Object.values(varMap);
 
   return merged;
 }
@@ -235,7 +240,7 @@ async function scrape() {
         process.exit(1);
       }
 
-      // Wait for the app to render
+      // Wait for app to render
       try {
         await page.waitForSelector(config.waitFor, { timeout: 10000 });
       } catch {
@@ -244,17 +249,23 @@ async function scrape() {
 
       // Scroll to trigger lazy-loaded elements
       await page.evaluate(() => window.scrollTo(0, document.body.scrollHeight / 2));
-      await page.waitForTimeout(1000);
+      await page.waitForTimeout(800);
       await page.evaluate(() => window.scrollTo(0, document.body.scrollHeight));
-      await page.waitForTimeout(1000);
+      await page.waitForTimeout(800);
+      await page.evaluate(() => window.scrollTo(0, 0));
+      await page.waitForTimeout(400);
 
-      // Extract tokens
-      const pool = await page.evaluate(extractTokensFromPage, selectors);
+      // Take a thumbnail screenshot for the report
+      const screenshotPath = `./output/screenshot-${route.label.toLowerCase().replace(/\s+/g, '-')}.png`;
+      await page.screenshot({ path: screenshotPath, clip: { x: 0, y: 0, width: 1440, height: 900 } });
+      ok(`Screenshot saved → ${screenshotPath}`);
+
+      // Extract tokens — pass routeMeta as a plain serialisable object
+      const routeMeta = { path: route.path, label: route.label };
+      const pool = await page.evaluate(extractTokensFromPage, selectors, routeMeta);
       pools.push(pool);
 
-      const colorCount = pool.colors.length;
-      const varCount   = pool.cssVars.length;
-      ok(`${route.label}: ${colorCount} color values, ${varCount} CSS vars collected`);
+      ok(`${route.label}: ${pool.colors.length} color values, ${pool.cssVars.length} CSS vars`);
 
     } catch (err) {
       warn(`Failed to scrape ${route.label}: ${err.message}`);
@@ -265,19 +276,18 @@ async function scrape() {
 
   await browser.close();
 
-  // Merge & save raw output
   const merged = mergePools(pools);
   const outPath = './output/tokens.raw.json';
   writeFileSync(outPath, JSON.stringify(merged, null, 2));
 
   log('Raw token pool saved →');
   info(outPath);
-  info(`Colors:       ${merged.colors.length} raw values`);
-  info(`CSS vars:     ${merged.cssVars.length}`);
-  info(`Font sizes:   ${merged.fontSizes.length}`);
-  info(`Spacings:     ${merged.spacings.length}`);
-  info(`Radii:        ${merged.radii.length}`);
-  info(`Shadows:      ${merged.shadows.length}`);
+  info(`Colors:     ${merged.colors.length} raw values`);
+  info(`CSS vars:   ${merged.cssVars.length}`);
+  info(`Font sizes: ${merged.fontSizes.length}`);
+  info(`Spacings:   ${merged.spacings.length}`);
+  info(`Radii:      ${merged.radii.length}`);
+  info(`Shadows:    ${merged.shadows.length}`);
   console.log('\n  → Run next: npm run export\n');
 }
 

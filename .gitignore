@@ -4,3 +4,4 @@ profiles/
 output/*.json
 output/*.css
 output/*.md
+output/screenshot-*.png
