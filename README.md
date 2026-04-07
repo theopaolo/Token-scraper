@@ -1,4 +1,4 @@
-# Token Scraper — Precious Plastic Community
+# Token Scraper
 
 Extracts design tokens from an auth-gated website and exports them to:
 - **Figma** via Tokens Studio plugin
