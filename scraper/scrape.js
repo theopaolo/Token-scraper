@@ -38,7 +38,7 @@ function checkSession() {
  * It must be self-contained (no imports).
  * routeMeta is passed in as a plain object { path, label }.
  */
-function extractTokensFromPage(selectors, routeMeta) {
+function extractTokensFromPage({ selectors, routeMeta }) {
   const pool = {
     colors:        [],
     fontFamilies:  [],
@@ -100,11 +100,9 @@ function extractTokensFromPage(selectors, routeMeta) {
     return val;
   }
 
-  // Build a short human-readable label for an element
   function elementLabel(el) {
     const tag = el.tagName.toLowerCase();
     const id  = el.id ? `#${el.id}` : '';
-    // Take first 2 meaningful classes (skip utility noise like 'sc-xxx')
     const classes = [...el.classList]
       .filter(c => c.length > 2 && !c.match(/^(sc-|css-|js-)/))
       .slice(0, 2)
@@ -113,50 +111,111 @@ function extractTokensFromPage(selectors, routeMeta) {
     return `${tag}${id}${classes}`;
   }
 
+  // ── Shared capture helper (inline so it's serialised with the function) ────
+  function captureProps(style, context) {
+    for (const prop of props) {
+      const val = style.getPropertyValue(prop).trim();
+      // Keep '0px' — it's valid for border-radius; only skip empty/keyword junk
+      if (!val || val === 'none' || val === 'normal' || val === 'auto') continue;
+
+      if (colorProps.has(prop)) {
+        const c = parseColor(val);
+        if (c) pool.colors.push({ value: c, prop, ...context });
+      }
+
+      if (spacingProps.has(prop) && val !== '0px') {
+        pool.spacings.push({ value: val, prop, ...context });
+      }
+
+      if (prop === 'font-family')    pool.fontFamilies.push({ value: val, ...context });
+      if (prop === 'font-size')      pool.fontSizes.push({ value: val, ...context });
+      if (prop === 'font-weight')    pool.fontWeights.push({ value: val, ...context });
+      if (prop === 'line-height')    pool.lineHeights.push({ value: val, ...context });
+      if (prop === 'letter-spacing') pool.letterSpacings.push({ value: val, ...context });
+      if (prop === 'border-radius')  pool.radii.push({ value: val, ...context });
+
+      if (prop === 'box-shadow' || prop === 'text-shadow') {
+        pool.shadows.push({ value: val, prop, ...context });
+      }
+      if (prop === 'z-index' && val !== 'auto') {
+        pool.zIndices.push({ value: val, ...context });
+      }
+      if (prop === 'transition') {
+        pool.transitions.push({ value: val, ...context });
+      }
+    }
+  }
+
+  // ── Phase 1: all DOM elements in their resting state ──────────────────────
   for (const selector of selectors) {
     let elements;
     try { elements = document.querySelectorAll(selector); } catch { continue; }
 
     for (const el of elements) {
-      const style   = getComputedStyle(el);
       const tag     = el.tagName.toLowerCase();
       const cls     = [...el.classList].join(' ');
       const label   = elementLabel(el);
-      const context = { route: routeMeta.path, routeLabel: routeMeta.label, selector, tag, cls, label };
+      const context = { route: routeMeta.path, routeLabel: routeMeta.label, selector, tag, cls, label, state: 'default' };
+      captureProps(getComputedStyle(el), context);
+    }
+  }
 
-      for (const prop of props) {
-        const val = style.getPropertyValue(prop).trim();
-        if (!val || val === 'none' || val === 'normal' || val === 'auto' || val === '0px') continue;
+  // ── Phase 2: interactive states (hover / focus / active) ──────────────────
+  // Strategy: for each pseudo-state, inject a stylesheet rule that re-maps
+  // the pseudo-class to a real class (__s-hover etc.), add the class to the
+  // element, read getComputedStyle, then remove it.
+  const pseudoStates = [
+    { state: ':hover',  cls: '__s-hover'  },
+    { state: ':focus',  cls: '__s-focus'  },
+    { state: ':active', cls: '__s-active' },
+  ];
 
-        if (colorProps.has(prop)) {
-          const c = parseColor(val);
-          if (c) pool.colors.push({ value: c, prop, ...context });
+  // Build one injected stylesheet that clones every pseudo-rule as a class rule
+  const ruleTexts = [];
+  for (const sheet of document.styleSheets) {
+    try {
+      for (const rule of sheet.cssRules) {
+        if (!rule.selectorText) continue;
+        for (const { state, cls } of pseudoStates) {
+          if (rule.selectorText.includes(state)) {
+            const newSel = rule.selectorText.replace(new RegExp(state.replace(':', '\\:'), 'g'), `.${cls}`);
+            ruleTexts.push(`${newSel} { ${rule.style.cssText} }`);
+          }
         }
+      }
+    } catch { /* cross-origin */ }
+  }
 
-        if (spacingProps.has(prop)) {
-          pool.spacings.push({ value: val, prop, ...context });
-        }
+  if (ruleTexts.length > 0) {
+    const sheet = document.createElement('style');
+    sheet.id    = '__scraper-pseudo__';
+    sheet.textContent = ruleTexts.join('\n');
+    document.head.appendChild(sheet);
 
-        if (prop === 'font-family')    pool.fontFamilies.push({ value: val, ...context });
-        if (prop === 'font-size')      pool.fontSizes.push({ value: val, ...context });
-        if (prop === 'font-weight')    pool.fontWeights.push({ value: val, ...context });
-        if (prop === 'line-height')    pool.lineHeights.push({ value: val, ...context });
-        if (prop === 'letter-spacing') pool.letterSpacings.push({ value: val, ...context });
-        if (prop === 'border-radius')  pool.radii.push({ value: val, ...context });
+    const interactiveSels = ['button', 'a', 'input', 'select', 'textarea', '[role="button"]'];
 
-        if (prop === 'box-shadow' || prop === 'text-shadow') {
-          pool.shadows.push({ value: val, prop, ...context });
-        }
+    for (const sel of interactiveSels) {
+      let els;
+      try { els = document.querySelectorAll(sel); } catch { continue; }
 
-        if (prop === 'z-index' && val !== 'auto') {
-          pool.zIndices.push({ value: val, ...context });
-        }
+      for (const el of Array.from(els).slice(0, 40)) {
+        const tag   = el.tagName.toLowerCase();
+        const cls   = [...el.classList].join(' ');
+        const label = elementLabel(el);
 
-        if (prop === 'transition') {
-          pool.transitions.push({ value: val, ...context });
+        for (const { state, cls: stateClass } of pseudoStates) {
+          el.classList.add(stateClass);
+          const context = {
+            route: routeMeta.path, routeLabel: routeMeta.label,
+            selector: sel, tag, cls, label, state,
+          };
+          captureProps(getComputedStyle(el), context);
+          el.classList.remove(stateClass);
         }
       }
     }
+
+    sheet.remove();
   }
 
   return pool;
@@ -260,9 +319,9 @@ async function scrape() {
       await page.screenshot({ path: screenshotPath, clip: { x: 0, y: 0, width: 1440, height: 900 } });
       ok(`Screenshot saved → ${screenshotPath}`);
 
-      // Extract tokens — pass routeMeta as a plain serialisable object
+      // Extract tokens — wrap args in a single object (Playwright limitation)
       const routeMeta = { path: route.path, label: route.label };
-      const pool = await page.evaluate(extractTokensFromPage, selectors, routeMeta);
+      const pool = await page.evaluate(extractTokensFromPage, { selectors, routeMeta });
       pools.push(pool);
 
       ok(`${route.label}: ${pool.colors.length} color values, ${pool.cssVars.length} CSS vars`);
