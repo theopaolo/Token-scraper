@@ -138,129 +138,11 @@ ${Object.entries(cats).map(([t, r]) => section(t, r)).join('')}
 `;
 }
 
-// ─── Snapshot index ───────────────────────────────────────────────────────────
-
-/**
- * Builds a lookup map:  "tag|routeLabel" → snapshot[]
- * Used to find component previews for each token's usages.
- */
-function buildSnapshotIndex(snapshots) {
-  const index = {};
-  for (const snap of snapshots) {
-    const key = `${snap.tag}|${snap.routeLabel}`;
-    if (!index[key]) index[key] = [];
-    if (index[key].length < 4) index[key].push(snap);
-  }
-  return index;
-}
-
-// ─── Component preview renderer ───────────────────────────────────────────────
-
-/**
- * Converts a style object { 'background-color': 'rgb(...)' } to an inline CSS string.
- */
-function stylesToInline(styleObj) {
-  return Object.entries(styleObj).map(([p, v]) => `${p}:${v}`).join(';');
-}
-
-/**
- * Renders a single element (button, a, input, etc.) with inline styles.
- * Returns an HTML string safe to embed directly.
- */
-function renderElement(snap, stateName) {
-  const styles  = snap.states[stateName] || snap.states.default;
-  const inline  = stylesToInline(styles);
-  const { tag, text, type, placeholder } = snap;
-
-  // Self-closing elements
-  if (tag === 'input') {
-    const ph = placeholder ? ` placeholder="${placeholder.replace(/"/g, '&quot;')}"` : '';
-    const tp = type ? ` type="${type}"` : '';
-    return `<input${tp}${ph} style="${inline}" disabled />`;
-  }
-  if (tag === 'select') {
-    return `<select style="${inline}" disabled><option>${text || 'Option'}</option></select>`;
-  }
-  if (tag === 'textarea') {
-    const ph = placeholder ? ` placeholder="${placeholder.replace(/"/g, '&quot;')}"` : '';
-    return `<textarea${ph} style="${inline}" disabled></textarea>`;
-  }
-
-  // Inline / block elements — escape text content
-  const safeText = (text || tag).replace(/</g, '&lt;').replace(/>/g, '&gt;');
-  if (tag === 'a') {
-    return `<a href="#" style="${inline}" onclick="return false">${safeText}</a>`;
-  }
-  return `<${tag} style="${inline}">${safeText}</${tag}>`;
-}
 
 /**
  * Builds a component preview card for one snapshot,
  * with tabs for each available state.
  */
-function snapshotCard(snap) {
-  const availableStates = Object.keys(snap.states);
-  const stateLabels     = { default: 'Default', hover: 'Hover', focus: 'Focus', active: 'Active' };
-
-  // Build data-states JSON: { stateName: inlineCssString }
-  const statesData = {};
-  for (const s of availableStates) {
-    statesData[s] = stylesToInline(snap.states[s]);
-  }
-  const statesJSON = JSON.stringify(statesData).replace(/'/g, '&#39;');
-
-  const tabs = availableStates.map((s, i) =>
-    `<button class="st-tab${i === 0 ? ' active' : ''}" data-s="${s}">${stateLabels[s] ?? s}</button>`
-  ).join('');
-
-  const defaultEl = renderElement(snap, 'default');
-
-  // Detect if preview needs light vs dark stage bg
-  // (rough: if text color is light, stage bg should be dark)
-  const bgColor = snap.states.default['background-color'] || '';
-  const isTransparentBg = !bgColor || bgColor === 'rgba(0, 0, 0, 0)';
-  const stageBg = isTransparentBg ? '#f4f4f4' : '#ffffff';
-
-  return `
-  <div class="snap-card" data-states='${statesJSON}' data-route="${snap.routeLabel}">
-    <div class="snap-tabs">${tabs}</div>
-    <div class="snap-stage" style="background:${stageBg}">
-      ${defaultEl}
-    </div>
-    <div class="snap-meta">
-      <span class="snap-tag">${snap.tag}${snap.type ? `[${snap.type}]` : ''}</span>
-      <span class="snap-route">${snap.routeLabel}</span>
-    </div>
-  </div>`;
-}
-
-/**
- * Given a token's _usages array and the snapshot index,
- * returns up to 4 unique component preview cards.
- */
-function componentPreviews(usages, snapshotIndex) {
-  if (!usages || !usages.length) return '';
-
-  const seen  = new Set();
-  const cards = [];
-
-  for (const u of usages) {
-    const key   = `${u.tag}|${u.routeLabel}`;
-    const snaps = snapshotIndex[key] ?? [];
-    for (const snap of snaps) {
-      const dedupKey = `${snap.tag}|${snap.routeLabel}|${snap.text?.slice(0, 10)}`;
-      if (seen.has(dedupKey)) continue;
-      seen.add(dedupKey);
-      cards.push(snapshotCard(snap));
-      if (cards.length >= 4) break;
-    }
-    if (cards.length >= 4) break;
-  }
-
-  if (!cards.length) return '';
-  return `<div class="comp-previews">${cards.join('')}</div>`;
-}
-
 // ─── Token card generators ────────────────────────────────────────────────────
 
 function isLightHex(hex) {
@@ -276,10 +158,9 @@ function routePills(routes = []) {
   return routes.map(r => `<span class="route-pill" data-r="${r}">${r}</span>`).join('');
 }
 
-function colorCard([name, token], snapshotIndex) {
-  const routes  = token._routes ?? [];
-  const light   = isLightHex(token.$value);
-  const previews = componentPreviews(token._usages, snapshotIndex);
+function colorCard([name, token]) {
+  const routes = token._routes ?? [];
+  const light  = isLightHex(token.$value);
 
   return `
   <div class="token-card" data-routes="${routes.join(',')}" data-category="color">
@@ -289,14 +170,12 @@ function colorCard([name, token], snapshotIndex) {
     <div class="card-body">
       <div class="token-name">${name}</div>
       <div class="route-pills">${routePills(routes)}</div>
-      ${previews}
     </div>
   </div>`;
 }
 
-function typoCard([name, token], snapshotIndex) {
-  const routes   = token._routes ?? [];
-  const previews = componentPreviews(token._usages, snapshotIndex);
+function typoCard([name, token]) {
+  const routes = token._routes ?? [];
 
   let preview = '';
   if (name.includes('fontSize'))   preview = `<div class="typo-preview" style="font-size:${token.$value};line-height:1.3">Aa</div>`;
@@ -311,17 +190,15 @@ function typoCard([name, token], snapshotIndex) {
       <div class="token-name">${name}</div>
       <div class="token-value">${token.$value}</div>
       <div class="route-pills">${routePills(routes)}</div>
-      ${previews}
     </div>
   </div>`;
 }
 
-function spacingCard([name, token], snapshotIndex) {
-  const routes   = token._routes ?? [];
-  const px       = parseFloat(token.$value);
-  const barW     = Math.min(px * 2, 180);
-  const barH     = Math.min(Math.max(px, 4), 40);
-  const previews = componentPreviews(token._usages, snapshotIndex);
+function spacingCard([name, token]) {
+  const routes = token._routes ?? [];
+  const px     = parseFloat(token.$value);
+  const barW   = Math.min(px * 2, 180);
+  const barH   = Math.min(Math.max(px, 4), 40);
 
   return `
   <div class="token-card" data-routes="${routes.join(',')}" data-category="spacing">
@@ -332,15 +209,13 @@ function spacingCard([name, token], snapshotIndex) {
     <div class="card-body">
       <div class="token-name">${name}</div>
       <div class="route-pills">${routePills(routes)}</div>
-      ${previews}
     </div>
   </div>`;
 }
 
-function radiusCard([name, token], snapshotIndex) {
-  const routes   = token._routes ?? [];
-  const val      = parseFloat(token.$value) >= 999 ? '50%' : token.$value;
-  const previews = componentPreviews(token._usages, snapshotIndex);
+function radiusCard([name, token]) {
+  const routes = token._routes ?? [];
+  const val    = parseFloat(token.$value) >= 999 ? '50%' : token.$value;
 
   return `
   <div class="token-card" data-routes="${routes.join(',')}" data-category="radius">
@@ -351,7 +226,6 @@ function radiusCard([name, token], snapshotIndex) {
       <div class="token-name">${name}</div>
       <div class="token-value">${token.$value}</div>
       <div class="route-pills">${routePills(routes)}</div>
-      ${previews}
     </div>
   </div>`;
 }
@@ -374,9 +248,8 @@ function shadowCard([name, token]) {
 // ─── Report HTML ──────────────────────────────────────────────────────────────
 
 function buildReport(flatTokens, snapshots, sourceUrl) {
-  const config        = JSON.parse(readFileSync('./config.json', 'utf8'));
-  const routeLabels   = config.routes.map(r => r.label);
-  const snapshotIndex = buildSnapshotIndex(snapshots);
+  const config      = JSON.parse(readFileSync('./config.json', 'utf8'));
+  const routeLabels = config.routes.map(r => r.label);
 
   const byCategory = {
     'Brand Colors':   Object.entries(flatTokens).filter(([k]) => k.startsWith('color.brand') || k.startsWith('color.action')),
@@ -413,7 +286,7 @@ function buildReport(flatTokens, snapshots, sourceUrl) {
     <section class="report-section" id="section-${id}">
       <h2>${title} <span class="count">${entries.length}</span></h2>
       <div class="card-grid">
-        ${entries.map(e => cardFn(e, snapshotIndex)).join('')}
+        ${entries.map(e => cardFn(e)).join('')}
       </div>
     </section>`;
   }
@@ -586,49 +459,6 @@ function buildReport(flatTokens, snapshots, sourceUrl) {
     }
     .shadow-box { width: 48px; height: 48px; background: #fff; border-radius: 6px; }
 
-    /* ── Component previews ── */
-    .comp-previews {
-      display: flex; flex-direction: column; gap: 10px;
-      margin-top: 10px; padding-top: 10px;
-      border-top: 1px solid var(--border);
-    }
-
-    .snap-card {
-      border: 1px solid var(--border); border-radius: 7px; overflow: hidden;
-    }
-
-    .snap-tabs {
-      display: flex; background: var(--surface2); border-bottom: 1px solid var(--border);
-    }
-    .st-tab {
-      flex: 1; padding: 5px 0; font-size: 10px; font-weight: 500;
-      background: transparent; border: none; color: var(--muted);
-      cursor: pointer; transition: background .1s, color .1s;
-      border-right: 1px solid var(--border);
-    }
-    .st-tab:last-child { border-right: none; }
-    .st-tab:hover  { color: var(--text); background: var(--border); }
-    .st-tab.active { color: var(--accent2); background: var(--surface); }
-
-    .snap-stage {
-      padding: 14px; display: flex; align-items: center; justify-content: center;
-      min-height: 60px; border-bottom: 1px solid var(--border);
-    }
-    /* Reset native styles on previewed elements so they render from captured styles */
-    .snap-stage > * { all: revert; }
-    .snap-stage button,
-    .snap-stage a,
-    .snap-stage input,
-    .snap-stage select,
-    .snap-stage textarea { all: revert; max-width: 100%; }
-
-    .snap-meta {
-      display: flex; justify-content: space-between; align-items: center;
-      padding: 5px 8px;
-    }
-    .snap-tag   { font-size: 9px; font-family: var(--mono); color: var(--accent2); }
-    .snap-route { font-size: 9px; color: var(--muted); }
-
     /* ── Screenshots ── */
     .screenshot-grid {
       display: grid; grid-template-columns: repeat(auto-fill, minmax(280px, 1fr)); gap: 14px;
@@ -677,17 +507,6 @@ function buildReport(flatTokens, snapshots, sourceUrl) {
 </main>
 
 <script>
-  // ── Parse a style string into an object ─────────────────────────────────────
-  function parseStyleStr(str) {
-    const obj = {};
-    if (!str) return obj;
-    str.split(';').forEach(part => {
-      const idx = part.indexOf(':');
-      if (idx > 0) obj[part.slice(0, idx).trim()] = part.slice(idx + 1).trim();
-    });
-    return obj;
-  }
-
   // ── Route filter ────────────────────────────────────────────────────────────
   const pills = document.querySelectorAll('.filter-pill');
   const cards = document.querySelectorAll('.token-card, .screenshot-card');
@@ -703,16 +522,6 @@ function buildReport(flatTokens, snapshots, sourceUrl) {
       }
     });
 
-    // 2. Within visible token cards, filter individual snap-cards by route
-    document.querySelectorAll('.snap-card').forEach(snap => {
-      snap.style.display = (route === 'All' || snap.dataset.route === route) ? '' : 'none';
-    });
-
-    // 3. Hide comp-previews containers that have no visible snap-cards left
-    document.querySelectorAll('.comp-previews').forEach(cp => {
-      const hasVisible = [...cp.querySelectorAll('.snap-card')].some(s => s.style.display !== 'none');
-      cp.style.display = hasVisible ? '' : 'none';
-    });
   }
 
   pills.forEach(pill => {
@@ -723,27 +532,6 @@ function buildReport(flatTokens, snapshots, sourceUrl) {
     });
   });
 
-  // ── State tabs ──────────────────────────────────────────────────────────────
-  // Fix: always merge state styles ON TOP of default styles so font-family
-  // and other base properties are never lost when switching states.
-  document.querySelectorAll('.snap-card').forEach(card => {
-    const statesMap  = JSON.parse(card.dataset.states || '{}');
-    const stage      = card.querySelector('.snap-stage');
-    const el         = stage?.firstElementChild;
-    const defaultObj = parseStyleStr(statesMap['default'] || '');
-
-    card.querySelectorAll('.st-tab').forEach(tab => {
-      tab.addEventListener('click', () => {
-        card.querySelectorAll('.st-tab').forEach(t => t.classList.remove('active'));
-        tab.classList.add('active');
-
-        const stateObj = parseStyleStr(statesMap[tab.dataset.s] || '');
-        // Merge: start from default, overlay changed props from the active state
-        const merged   = { ...defaultObj, ...stateObj };
-        if (el) el.style.cssText = Object.entries(merged).map(([p, v]) => p + ':' + v).join(';');
-      });
-    });
-  });
 </script>
 </body>
 </html>`;

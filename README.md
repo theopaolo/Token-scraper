@@ -39,29 +39,41 @@ token-scraper/
 
 ---
 
-## Workflow
+## First-time setup
 
-### 1. Login (once)
+```bash
+npm install
+npx playwright install chromium
+```
+
+If you want auto-login, copy the example env file and fill in your credentials:
+```bash
+cp .env.example .env   # add PP_EMAIL and PP_PASSWORD
+```
+Without this the login script will open a browser and wait for you to log in manually — both work fine.
+
+---
+
+## How to use
+
+### Step 1 — Save a login session (once)
 ```bash
 npm run login
 ```
-Opens a real browser → you log in → session is saved. Re-run only when the session expires (~30 days).
+Opens a real browser window. Log in to the site, then come back to the terminal and press Enter. Your session is saved to `profiles/session.json`.
 
-### 2. Scrape
-```bash
-npm run scrape
-```
-Visits all routes headlessly, extracts computed styles, saves `output/tokens.raw.json`.
+You only need to redo this when the session expires (~30 days), or when switching accounts.
 
-### 3. Export
-```bash
-npm run export
-```
-Normalizes raw data → writes all output files.
-
-### Or run scrape + export in one shot:
+### Step 2 — Scrape + export
 ```bash
 npm run full
+```
+Visits all configured routes headlessly, extracts computed styles, normalises them into tokens, and writes all output files.
+
+If you want to run the two steps separately:
+```bash
+npm run scrape   # → output/tokens.raw.json
+npm run export   # → all final output files
 ```
 
 ---
