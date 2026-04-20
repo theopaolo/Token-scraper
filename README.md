@@ -110,9 +110,4 @@ Edit `config.json` → `routes` array. Re-run `npm run scrape`.
 
 ```bash
 npm run login
-<<<<<<< Updated upstream
 ```
-=======
-```
-
->>>>>>> Stashed changes
