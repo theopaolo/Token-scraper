@@ -1,6 +1,7 @@
 # Token Scraper
 
 Extracts design tokens from an auth-gated website and exports them to:
+
 - **Figma** via Tokens Studio plugin
 - **CSS** custom properties
 - **Claude** reference document
@@ -80,12 +81,14 @@ npm run export   # → all final output files
 
 ## Output files
 
-| File | Use for |
-|---|---|
-| `output/tokens.json` | W3C standard format, archive / interop |
+
+| File                       | Use for                                |
+| -------------------------- | -------------------------------------- |
+| `output/tokens.json`       | W3C standard format, archive / interop |
 | `output/tokens-figma.json` | Import into Tokens Studio Figma plugin |
-| `output/tokens.css` | Paste into any web project |
-| `output/design-system.md` | Attach to Claude as design context |
+| `output/tokens.css`        | Paste into any web project             |
+| `output/design-system.md`  | Attach to Claude as design context     |
+
 
 ---
 
@@ -107,4 +110,9 @@ Edit `config.json` → `routes` array. Re-run `npm run scrape`.
 
 ```bash
 npm run login
+<<<<<<< Updated upstream
 ```
+=======
+```
+
+>>>>>>> Stashed changes
