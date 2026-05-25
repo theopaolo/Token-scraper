@@ -1,7 +1,4 @@
 node_modules/
 .env
 profiles/
-output/*.json
-output/*.css
-output/*.md
-output/screenshot-*.png
+output/

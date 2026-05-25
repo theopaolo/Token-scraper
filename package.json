@@ -1,18 +1,23 @@
 {
   "name": "token-scraper",
-  "version": "1.0.0",
-  "description": "Scrape design tokens from auth-gated websites and export to Figma / CSS / Claude reference",
+  "version": "2.0.0",
+  "description": "Interactive CLI to extract design tokens from any website",
   "type": "module",
+  "bin": {
+    "token-scraper": "./index.js"
+  },
   "scripts": {
-    "login":  "node scraper/login.js",
-    "scrape": "node scraper/scrape.js",
-    "export": "node scraper/export.js",
-    "full":   "node scraper/scrape.js && node scraper/export.js"
+    "start": "node index.js",
+    "lint:css": "stylelint output/tokens.css --fix --config .stylelintrc.json"
   },
   "dependencies": {
+    "@clack/prompts": "^1.4.0",
     "chroma-js": "^2.4.2",
     "color-namer": "^1.4.0",
     "dotenv": "^16.4.5",
     "playwright": "^1.43.1"
+  },
+  "devDependencies": {
+    "stylelint": "^16.6.0"
   }
 }
