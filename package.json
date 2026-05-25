@@ -11,11 +11,13 @@
     "lint:css": "stylelint output/tokens.css --fix --config .stylelintrc.json"
   },
   "dependencies": {
+    "@axe-core/playwright": "^4.11.3",
     "@clack/prompts": "^1.4.0",
     "chroma-js": "^2.4.2",
     "color-namer": "^1.4.0",
     "dotenv": "^16.4.5",
-    "playwright": "^1.43.1"
+    "playwright": "^1.43.1",
+    "purgecss": "^8.0.0"
   },
   "devDependencies": {
     "stylelint": "^16.6.0"

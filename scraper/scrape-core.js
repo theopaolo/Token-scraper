@@ -8,7 +8,7 @@
  * Runs inside the browser via page.evaluate().
  * Self-contained — no imports.
  */
-export function extractTokensFromPage({ selectors, routeMeta }) {
+export function extractTokensFromPage({ selectors, routeMeta, visibleOnly = true }) {
 
   const pool = {
     colors:        [],
@@ -26,15 +26,21 @@ export function extractTokensFromPage({ selectors, routeMeta }) {
     snapshots:     [],
   };
 
+  const rootSelectors = new Set([':root', 'html', 'body', ':where(html)', ':where(:root)', '*']);
   for (const sheet of document.styleSheets) {
     try {
       for (const rule of sheet.cssRules) {
-        if (rule.style) {
-          for (const prop of rule.style) {
-            if (prop.startsWith('--')) {
-              const val = rule.style.getPropertyValue(prop).trim();
-              if (val) pool.cssVars.push({ name: prop, value: val, route: routeMeta.path, routeLabel: routeMeta.label });
-            }
+        if (!rule.style) continue;
+        if (visibleOnly) {
+          if (!rule.selectorText) continue;
+          const sel = rule.selectorText.trim().toLowerCase();
+          const isRoot = rootSelectors.has(sel) || sel === 'html, body' || sel === ':root, :host';
+          if (!isRoot) continue;
+        }
+        for (const prop of rule.style) {
+          if (prop.startsWith('--')) {
+            const val = rule.style.getPropertyValue(prop).trim();
+            if (val) pool.cssVars.push({ name: prop, value: val, route: routeMeta.path, routeLabel: routeMeta.label });
           }
         }
       }
@@ -91,6 +97,18 @@ export function extractTokensFromPage({ selectors, routeMeta }) {
     return `${tag}${id}${classes}`;
   }
 
+  function isVisible(el) {
+    if (!el.offsetParent && el.tagName !== 'HTML' && el.tagName !== 'BODY') {
+      const style = getComputedStyle(el);
+      if (style.display === 'none' || style.position !== 'fixed') return false;
+    }
+    const rect = el.getBoundingClientRect();
+    if (rect.width === 0 && rect.height === 0) return false;
+    const style = getComputedStyle(el);
+    if (style.visibility === 'hidden' || style.opacity === '0') return false;
+    return true;
+  }
+
   function captureProps(style, context) {
     for (const prop of tokenProps) {
       const val = style.getPropertyValue(prop).trim();
@@ -131,11 +149,12 @@ export function extractTokensFromPage({ selectors, routeMeta }) {
     return result;
   }
 
-  // Phase 1: all DOM elements, resting state
+  // Phase 1: DOM elements, resting state
   for (const selector of selectors) {
     let elements;
     try { elements = document.querySelectorAll(selector); } catch { continue; }
     for (const el of elements) {
+      if (visibleOnly && !isVisible(el)) continue;
       captureProps(getComputedStyle(el), {
         route: routeMeta.path, routeLabel: routeMeta.label,
         selector, tag: el.tagName.toLowerCase(),
@@ -186,7 +205,7 @@ export function extractTokensFromPage({ selectors, routeMeta }) {
     let els;
     try { els = document.querySelectorAll(sel); } catch { continue; }
 
-    for (const el of Array.from(els).slice(0, 30)) {
+    for (const el of (visibleOnly ? Array.from(els).filter(isVisible) : Array.from(els)).slice(0, 30)) {
       const tag   = el.tagName.toLowerCase();
       const cls   = [...el.classList].join(' ');
       const label = elementLabel(el);
@@ -253,6 +272,133 @@ export function extractTokensFromPage({ selectors, routeMeta }) {
 
   pseudoSheet.remove();
   return pool;
+}
+
+/**
+ * Extracts CSS overview stats — like Chrome DevTools CSS Overview panel.
+ * Runs inside the browser via page.evaluate().
+ */
+export function extractCSSOverview() {
+
+  const summary = {
+    elements: document.querySelectorAll('*').length,
+    externalStylesheets: 0,
+    inlineStyleElements: document.querySelectorAll('style').length,
+    styleRules: 0,
+    mediaQueries: {},
+    selectors: { class: 0, id: 0, type: 0, universal: 0, attribute: 0 },
+  };
+
+  // ── Colors by usage ──
+  const colorsByUsage = { background: {}, text: {}, border: {}, fill: {} };
+
+  // ── Font stats ──
+  const fontStats = {};
+
+  // ── Scan stylesheets ──
+  for (const sheet of document.styleSheets) {
+    try {
+      if (sheet.href) summary.externalStylesheets++;
+      for (const rule of sheet.cssRules) {
+        if (rule.type === CSSRule.MEDIA_RULE) {
+          const mq = rule.conditionText || rule.media.mediaText;
+          if (mq) summary.mediaQueries[mq] = (summary.mediaQueries[mq] || 0) + rule.cssRules.length;
+        }
+        if (rule.selectorText) {
+          summary.styleRules++;
+          const sels = rule.selectorText.split(',');
+          for (const s of sels) {
+            const t = s.trim();
+            if (t.startsWith('*')) summary.selectors.universal++;
+            else if (t.includes('#')) summary.selectors.id++;
+            else if (t.includes('.')) summary.selectors.class++;
+            else if (t.includes('[')) summary.selectors.attribute++;
+            else summary.selectors.type++;
+          }
+        }
+      }
+    } catch {}
+  }
+
+  // ── Scan visible elements ──
+  const allElements = document.querySelectorAll('*');
+  for (const el of allElements) {
+    const style = getComputedStyle(el);
+    const rect = el.getBoundingClientRect();
+    if (rect.width === 0 && rect.height === 0) continue;
+    if (style.display === 'none' || style.visibility === 'hidden') continue;
+
+    // Colors by usage
+    const bg = style.backgroundColor;
+    const fg = style.color;
+    const bc = style.borderTopColor;
+
+    if (bg && bg !== 'rgba(0, 0, 0, 0)' && bg !== 'transparent') {
+      colorsByUsage.background[bg] = (colorsByUsage.background[bg] || 0) + 1;
+    }
+    if (fg && fg !== 'rgba(0, 0, 0, 0)') {
+      colorsByUsage.text[fg] = (colorsByUsage.text[fg] || 0) + 1;
+    }
+    if (bc && bc !== 'rgba(0, 0, 0, 0)' && bc !== style.color) {
+      colorsByUsage.border[bc] = (colorsByUsage.border[bc] || 0) + 1;
+    }
+
+    // SVG fills
+    const fill = style.fill;
+    if (fill && fill !== 'none' && fill !== 'rgb(0, 0, 0)' && el.closest('svg')) {
+      colorsByUsage.fill[fill] = (colorsByUsage.fill[fill] || 0) + 1;
+    }
+
+    // Font stats
+    const family = style.fontFamily;
+    if (family) {
+      if (!fontStats[family]) fontStats[family] = { sizes: {}, weights: {}, lineHeights: {} };
+      const fs = style.fontSize;
+      const fw = style.fontWeight;
+      const lh = style.lineHeight;
+      fontStats[family].sizes[fs] = (fontStats[family].sizes[fs] || 0) + 1;
+      fontStats[family].weights[fw] = (fontStats[family].weights[fw] || 0) + 1;
+      fontStats[family].lineHeights[lh] = (fontStats[family].lineHeights[lh] || 0) + 1;
+    }
+
+  }
+
+  // Sort colors by occurrence count
+  function sortByCount(obj) {
+    return Object.entries(obj)
+      .sort((a, b) => b[1] - a[1])
+      .map(([value, count]) => ({ value, count }));
+  }
+
+  // Sort font stats by occurrence
+  function sortFontProp(obj) {
+    return Object.entries(obj).sort((a, b) => b[1] - a[1]).map(([value, count]) => ({ value, count }));
+  }
+
+  const fonts = Object.entries(fontStats).map(([family, stats]) => ({
+    family,
+    sizes: sortFontProp(stats.sizes),
+    weights: sortFontProp(stats.weights),
+    lineHeights: sortFontProp(stats.lineHeights),
+  })).sort((a, b) => {
+    const aTotal = a.sizes.reduce((s, x) => s + x.count, 0);
+    const bTotal = b.sizes.reduce((s, x) => s + x.count, 0);
+    return bTotal - aTotal;
+  });
+
+  return {
+    summary,
+    colors: {
+      background: sortByCount(colorsByUsage.background),
+      text: sortByCount(colorsByUsage.text),
+      border: sortByCount(colorsByUsage.border),
+      fill: sortByCount(colorsByUsage.fill),
+    },
+    fonts,
+    mediaQueries: Object.entries(summary.mediaQueries)
+      .sort((a, b) => b[1] - a[1])
+      .map(([query, count]) => ({ query, count })),
+  };
 }
 
 export function mergePools(pools) {

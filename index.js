@@ -2,14 +2,17 @@
 
 import * as p from '@clack/prompts';
 import { chromium } from 'playwright';
-import { mkdirSync, writeFileSync, existsSync } from 'fs';
+import { mkdirSync, writeFileSync, readFileSync, existsSync, unlinkSync } from 'fs';
 import { execSync } from 'child_process';
-import { extractTokensFromPage, mergePools } from './scraper/scrape-core.js';
+import { PurgeCSS } from 'purgecss';
+import AxeBuilder from '@axe-core/playwright';
+import { extractTokensFromPage, extractCSSOverview, mergePools } from './scraper/scrape-core.js';
 import {
   clusterColors, nameColors, normalizeTypography,
   normalizeSpacing, normalizeRadii, normalizeShadows, normalizeCssVars,
 } from './scraper/normalize.js';
 import { writeCSS, writeW3C, writeFigma, writeMarkdown, writeReport } from './scraper/output.js';
+import { analyzeTokens, deduplicateTokens, writeCleanCSS, writeHealthReport } from './scraper/analyze.js';
 import { loginInteractive, loginWithCredentials, hasSession } from './scraper/auth.js';
 import 'dotenv/config';
 
@@ -30,6 +33,118 @@ const DEFAULT_SELECTORS = [
 
 const SESSION_DIR = './profiles';
 const SESSION_FILE = `${SESSION_DIR}/session.json`;
+
+function mergeOverviews(overviews) {
+  if (!overviews.length) return null;
+  if (overviews.length === 1) return overviews[0];
+
+  const merged = {
+    summary: { ...overviews[0].summary },
+    colors: { background: {}, text: {}, border: {}, fill: {} },
+    fonts: {},
+    mediaQueries: {},
+  };
+
+  for (const ov of overviews) {
+    merged.summary.elements += ov === overviews[0] ? 0 : ov.summary.elements;
+    merged.summary.styleRules += ov === overviews[0] ? 0 : ov.summary.styleRules;
+
+    for (const usage of ['background', 'text', 'border', 'fill']) {
+      for (const { value, count } of ov.colors[usage]) {
+        merged.colors[usage][value] = (merged.colors[usage][value] || 0) + count;
+      }
+    }
+
+    for (const font of ov.fonts) {
+      if (!merged.fonts[font.family]) merged.fonts[font.family] = { sizes: {}, weights: {}, lineHeights: {} };
+      for (const { value, count } of font.sizes) merged.fonts[font.family].sizes[value] = (merged.fonts[font.family].sizes[value] || 0) + count;
+      for (const { value, count } of font.weights) merged.fonts[font.family].weights[value] = (merged.fonts[font.family].weights[value] || 0) + count;
+      for (const { value, count } of font.lineHeights) merged.fonts[font.family].lineHeights[value] = (merged.fonts[font.family].lineHeights[value] || 0) + count;
+    }
+
+    for (const { query, count } of ov.mediaQueries) {
+      merged.mediaQueries[query] = (merged.mediaQueries[query] || 0) + count;
+    }
+
+  }
+
+  const sortByCount = (obj) => Object.entries(obj).sort((a, b) => b[1] - a[1]).map(([value, count]) => ({ value, count }));
+
+  return {
+    summary: merged.summary,
+    colors: {
+      background: sortByCount(merged.colors.background),
+      text: sortByCount(merged.colors.text),
+      border: sortByCount(merged.colors.border),
+      fill: sortByCount(merged.colors.fill),
+    },
+    fonts: Object.entries(merged.fonts).map(([family, stats]) => ({
+      family,
+      sizes: sortByCount(stats.sizes),
+      weights: sortByCount(stats.weights),
+      lineHeights: sortByCount(stats.lineHeights),
+    })).sort((a, b) => b.sizes.reduce((s, x) => s + x.count, 0) - a.sizes.reduce((s, x) => s + x.count, 0)),
+    mediaQueries: sortByCount(merged.mediaQueries),
+  };
+}
+
+function buildA11yReport(results, sourceUrl) {
+  let md = `# Accessibility Report (axe-core)
+> Source: ${sourceUrl}
+> Generated: ${new Date().toISOString().split('T')[0]}
+> Standard: WCAG 2.1 AA + best practices
+
+`;
+
+  for (const result of results) {
+    md += `## ${result.route}\n\n`;
+
+    if (result.violations.length === 0) {
+      md += `All checks passing.\n\n`;
+    } else {
+      md += `### Violations (${result.violations.length})\n\n`;
+      for (const v of result.violations) {
+        const impact = v.impact ? `[${v.impact.toUpperCase()}]` : '';
+        md += `#### ${impact} ${v.help}\n\n`;
+        md += `- Rule: \`${v.id}\`\n`;
+        md += `- WCAG: ${v.tags.filter(t => t.startsWith('wcag')).join(', ') || 'best-practice'}\n`;
+        md += `- Impact: ${v.impact || 'unknown'}\n`;
+        md += `- [Learn more](${v.helpUrl})\n\n`;
+
+        if (v.nodes.length) {
+          md += `**Affected elements (${v.nodes.length}):**\n\n`;
+          for (const node of v.nodes.slice(0, 5)) {
+            md += `- \`${node.target.join(' > ')}\`\n`;
+            if (node.failureSummary) {
+              md += `  ${node.failureSummary.split('\n')[0]}\n`;
+            }
+          }
+          if (v.nodes.length > 5) {
+            md += `- _...and ${v.nodes.length - 5} more_\n`;
+          }
+          md += '\n';
+        }
+      }
+    }
+
+    if (result.incomplete?.length) {
+      md += `### Needs Review (${result.incomplete.length})\n\n`;
+      for (const inc of result.incomplete) {
+        md += `- **${inc.help}** (\`${inc.id}\`) — ${inc.nodes.length} element(s)\n`;
+      }
+      md += '\n';
+    }
+
+    md += `### Summary\n\n`;
+    md += `| | Count |\n|---|---|\n`;
+    md += `| Passing | ${result.passes.length} |\n`;
+    md += `| Violations | ${result.violations.length} |\n`;
+    md += `| Needs review | ${result.incomplete?.length ?? 0} |\n`;
+    md += `| Not applicable | ${result.inapplicable?.length ?? 0} |\n\n`;
+  }
+
+  return md;
+}
 
 async function main() {
   console.clear();
@@ -161,7 +276,18 @@ async function main() {
     }
   }
 
-  // ── 4. Stylelint ───────────────────────────────────────────────────────────
+  // ── 4. Scan mode ────────────────────────────────────────────────────────────
+
+  const scanMode = await p.select({
+    message: 'How should we extract tokens?',
+    options: [
+      { value: 'visible', label: 'Page only',   hint: 'only visible elements + :root vars — clean, focused' },
+      { value: 'full',    label: 'Full source',  hint: 'all stylesheets + all elements — broader, noisier' },
+    ],
+  });
+  if (p.isCancel(scanMode)) { p.cancel('Cancelled.'); process.exit(0); }
+
+  // ── 5. Stylelint ───────────────────────────────────────────────────────────
 
   const useLint = await p.confirm({
     message: 'Run stylelint to clean up the CSS output?',
@@ -169,23 +295,33 @@ async function main() {
   });
   if (p.isCancel(useLint)) { p.cancel('Cancelled.'); process.exit(0); }
 
-  // ── 5. Output formats ──────────────────────────────────────────────────────
+  // ── 6. Accessibility audit ──────────────────────────────────────────────────
+
+  const useA11y = await p.confirm({
+    message: 'Run accessibility audit? (axe-core WCAG evaluation)',
+    initialValue: true,
+  });
+  if (p.isCancel(useA11y)) { p.cancel('Cancelled.'); process.exit(0); }
+
+  // ── 7. Output formats ──────────────────────────────────────────────────────
 
   const outputs = await p.multiselect({
     message: 'Which output formats do you want?',
     options: [
-      { value: 'css',    label: 'CSS custom properties',  hint: 'tokens.css — :root { --token: value }' },
-      { value: 'w3c',    label: 'W3C Design Tokens JSON', hint: 'tokens.json — standard format' },
-      { value: 'figma',  label: 'Figma Tokens Studio',    hint: 'tokens-figma.json — for Tokens Studio plugin' },
-      { value: 'md',     label: 'Design system reference', hint: 'design-system.md — markdown doc' },
-      { value: 'report', label: 'HTML visual report',     hint: 'report.html — interactive token gallery' },
+      { value: 'css',    label: 'CSS custom properties',   hint: 'tokens.css — full extraction' },
+      { value: 'clean',  label: 'Clean CSS (deduplicated)', hint: 'tokens.clean.css — one token per unique value' },
+      { value: 'health', label: 'CSS health report',       hint: 'health-report.md — duplication analysis & grade' },
+      { value: 'w3c',    label: 'W3C Design Tokens JSON',  hint: 'tokens.json — standard format' },
+      { value: 'figma',  label: 'Figma Tokens Studio',     hint: 'tokens-figma.json — for Tokens Studio plugin' },
+      { value: 'md',     label: 'Design system reference',  hint: 'design-system.md — markdown doc' },
+      { value: 'report', label: 'HTML visual report',      hint: 'report.html — interactive token gallery' },
     ],
     required: true,
-    initialValues: ['css'],
+    initialValues: ['clean', 'health'],
   });
   if (p.isCancel(outputs)) { p.cancel('Cancelled.'); process.exit(0); }
 
-  // ── 6. Output directory ────────────────────────────────────────────────────
+  // ── 7. Output directory ────────────────────────────────────────────────────
 
   const outputDir = await p.text({
     message: 'Output directory:',
@@ -213,6 +349,9 @@ async function main() {
 
   const pools = [];
   const routeLabels = [];
+  const htmlContents = [];
+  const overviews = [];
+  const a11yResults = [];
 
   for (const route of routes) {
     const fullUrl = route.startsWith('http') ? route : baseUrl + route;
@@ -233,14 +372,30 @@ async function main() {
       await page.waitForTimeout(300);
 
       const screenshotPath = `${outputDir}/screenshot-${label.toLowerCase()}.png`;
-      await page.screenshot({ path: screenshotPath, clip: { x: 0, y: 0, width: 1440, height: 900 } });
+      await page.screenshot({ path: screenshotPath, fullPage: true });
 
       const routeMeta = { path: route, label };
       const pool = await page.evaluate(extractTokensFromPage, {
         selectors: DEFAULT_SELECTORS,
         routeMeta,
+        visibleOnly: scanMode === 'visible',
       });
       pools.push(pool);
+
+      const overview = await page.evaluate(extractCSSOverview);
+      overviews.push(overview);
+
+      if (useA11y) {
+        try {
+          const axeResults = await new AxeBuilder({ page })
+            .withTags(['wcag2a', 'wcag2aa', 'wcag21a', 'wcag21aa', 'best-practice'])
+            .analyze();
+          a11yResults.push({ route: label, ...axeResults });
+        } catch {}
+      }
+
+      const html = await page.content();
+      htmlContents.push(html);
     } catch (err) {
       p.log.warn(`Failed to scrape ${label}: ${err.message}`);
     } finally {
@@ -265,6 +420,9 @@ async function main() {
 
   const merged = mergePools(pools);
 
+  // Merge CSS overview data across pages
+  const mergedOverview = mergeOverviews(overviews);
+
   const clusters = clusterColors(merged.colors);
   const colorTokens = nameColors(clusters);
   const typographyTokens = normalizeTypography(merged);
@@ -286,6 +444,18 @@ async function main() {
 
   s2.stop(`Found ${totalTokens} tokens`);
 
+  // ── Analyze & deduplicate ─────────────────────────────────────────────────
+
+  const analysis = analyzeTokens(flatTokens);
+  const { clean: cleanTokens, aliasMap } = deduplicateTokens(flatTokens);
+  const cleanCount = Object.keys(cleanTokens).length;
+
+  if (analysis.duplicateCount > 0) {
+    p.log.info(`Health: ${analysis.grade.score} — ${analysis.duplicateCount} duplicates found (${analysis.duplicationRatio}%), ${cleanCount} unique tokens`);
+  } else {
+    p.log.success('Health: A — no duplicate values found');
+  }
+
   // ── Export ─────────────────────────────────────────────────────────────────
 
   const s3 = p.spinner();
@@ -297,6 +467,12 @@ async function main() {
 
   if (outputs.includes('css')) {
     writtenFiles.push(writeCSS(flatTokens, baseUrl, outputDir));
+  }
+  if (outputs.includes('clean')) {
+    writtenFiles.push(writeCleanCSS(cleanTokens, aliasMap, baseUrl, outputDir));
+  }
+  if (outputs.includes('health')) {
+    writtenFiles.push(writeHealthReport(analysis, mergedOverview, baseUrl, outputDir));
   }
   if (outputs.includes('w3c')) {
     writtenFiles.push(writeW3C(flatTokens, outputDir));
@@ -311,20 +487,87 @@ async function main() {
     writtenFiles.push(writeReport(flatTokens, merged.snapshots ?? [], baseUrl, routeLabels, outputDir));
   }
 
+  // ── Accessibility report ────────────────────────────────────────────────────
+
+  if (useA11y && a11yResults.length) {
+    const a11yPath = `${outputDir}/a11y-report.md`;
+    writeFileSync(a11yPath, buildA11yReport(a11yResults, baseUrl));
+    writtenFiles.push(a11yPath);
+
+    const totalViolations = a11yResults.reduce((sum, r) => sum + r.violations.length, 0);
+    const totalPasses = a11yResults.reduce((sum, r) => sum + r.passes.length, 0);
+    if (totalViolations > 0) {
+      p.log.warn(`Accessibility: ${totalViolations} violation(s) found across ${a11yResults.length} page(s)`);
+    } else {
+      p.log.success(`Accessibility: all ${totalPasses} checks passing`);
+    }
+  }
+
   s3.stop('Files written');
 
-  // ── Stylelint ──────────────────────────────────────────────────────────────
+  // ── Stylelint — normalize colors, collapse shorthands, fix notation ────────
 
-  if (useLint && outputs.includes('css')) {
+  const cssFiles = [];
+  if (outputs.includes('css')) cssFiles.push(`${outputDir}/tokens.css`);
+  if (outputs.includes('clean')) cssFiles.push(`${outputDir}/tokens.clean.css`);
+
+  if (useLint && cssFiles.length) {
     const s4 = p.spinner();
-    s4.start('Running stylelint...');
-    try {
-      execSync(`npx stylelint "${outputDir}/tokens.css" --fix --config .stylelintrc.json`, {
-        stdio: 'pipe', cwd: process.cwd(),
-      });
-      s4.stop('Stylelint passed');
-    } catch {
-      s4.stop('Stylelint applied fixes');
+    s4.start('Stylelint — normalizing values...');
+    for (const file of cssFiles) {
+      try {
+        execSync(`npx stylelint "${file}" --fix --config .stylelintrc.json`, {
+          stdio: 'pipe', cwd: process.cwd(),
+        });
+      } catch {}
+    }
+    s4.stop('Stylelint — colors, shorthands, and notation normalized');
+  }
+
+  // ── PurgeCSS — remove vars not referenced in the actual page HTML ─────────
+
+  if (cssFiles.length && htmlContents.length) {
+    const s5 = p.spinner();
+    s5.start('PurgeCSS — removing unreferenced variables...');
+
+    const htmlPath = `${outputDir}/_pages.html`;
+    writeFileSync(htmlPath, htmlContents.join('\n'));
+
+    let purgedCount = 0;
+    for (const file of cssFiles) {
+      try {
+        const before = readFileSync(file, 'utf8');
+        const beforeCount = (before.match(/--[\w-]+\s*:/g) || []).length;
+
+        const result = await new PurgeCSS().purge({
+          content: [htmlPath],
+          css: [{ raw: before }],
+          variables: true,
+          safelist: {
+            variables: [
+              /^--color-/,
+              /^--typography-/,
+              /^--spacing-/,
+              /^--borderRadius-/,
+              /^--shadow-/,
+            ],
+          },
+        });
+
+        if (result[0]?.css) {
+          writeFileSync(file, result[0].css);
+          const afterCount = (result[0].css.match(/--[\w-]+\s*:/g) || []).length;
+          purgedCount += beforeCount - afterCount;
+        }
+      } catch {}
+    }
+
+    try { unlinkSync(htmlPath); } catch {}
+
+    if (purgedCount > 0) {
+      s5.stop(`PurgeCSS — removed ${purgedCount} unreferenced variable(s)`);
+    } else {
+      s5.stop('PurgeCSS — all variables are in use');
     }
   }
 
@@ -334,13 +577,24 @@ async function main() {
     [
       `Source:  ${baseUrl}`,
       `Routes:  ${routeLabels.join(', ')}`,
-      `Tokens:  ${totalTokens}`,
+      '',
+      `Tokens:  ${totalTokens} extracted → ${cleanCount} unique`,
       `  Colors:      ${Object.keys(colorTokens).length}`,
       `  Typography:  ${Object.keys(typographyTokens).length}`,
       `  Spacing:     ${Object.keys(spacingTokens).length}`,
       `  Radii:       ${Object.keys(radiiTokens).length}`,
       `  Shadows:     ${Object.keys(shadowTokens).length}`,
       `  CSS vars:    ${Object.keys(cssVarTokens).length}`,
+      '',
+      `Health:  ${analysis.grade.score} — ${analysis.grade.label}`,
+      `  Duplicates:  ${analysis.duplicateCount} (${analysis.duplicationRatio}%)`,
+      `  Groups:      ${analysis.groups.length} shared values`,
+      ...(mergedOverview ? [
+        `  Media queries: ${mergedOverview.mediaQueries.length}`,
+      ] : []),
+      ...(a11yResults.length ? [
+        `  A11y:        ${a11yResults.reduce((s, r) => s + r.violations.length, 0)} violations / ${a11yResults.reduce((s, r) => s + r.passes.length, 0)} passing (axe-core)`,
+      ] : []),
       '',
       ...writtenFiles.map(f => `  ${f}`),
     ].join('\n'),
