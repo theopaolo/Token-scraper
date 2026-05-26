@@ -105,6 +105,19 @@ export function nameColors(clusters) {
     }
   }
 
+  function colorFormats(hex) {
+    try {
+      const c = chroma(hex);
+      const [l, ch, h] = c.lch();
+      const lch = `lch(${l.toFixed(2)}% ${ch.toFixed(2)} ${(h || 0).toFixed(2)})`;
+      const [ol, oc, oh] = c.oklch();
+      const oklch = `oklch(${(ol * 100).toFixed(2)}% ${oc.toFixed(3)} ${(oh || 0).toFixed(2)})`;
+      return { lch, oklch };
+    } catch {
+      return {};
+    }
+  }
+
   neutrals.forEach((c) => {
     const lum = Math.round(chroma(c.hex).luminance() * 900) + 100;
     const step = Math.round(lum / 100) * 100;
@@ -112,6 +125,7 @@ export function nameColors(clusters) {
     tokens[name] = {
       $value: c.hex, $type: 'color',
       _count: c.count, _usages: c.usages, _routes: c.routes, _variants: c.variants,
+      ...colorFormats(c.hex),
     };
   });
 
@@ -131,6 +145,7 @@ export function nameColors(clusters) {
     tokens[name] = {
       $value: c.hex, $type: 'color',
       _count: c.count, _usages: c.usages, _routes: c.routes, _variants: c.variants,
+      ...colorFormats(c.hex),
     };
   });
 
@@ -198,6 +213,27 @@ export function normalizeTypography(raw) {
 }
 
 // ─── Spacing normalization ──────────────────────────────────────────────────
+
+export function detectSpacingScale(rawSpacings) {
+  const values = [];
+  for (const s of rawSpacings) {
+    const px = parseFloat(s.value);
+    if (px > 0 && px <= 200) values.push(px);
+  }
+  if (!values.length) return null;
+
+  const candidates = [4, 8, 6, 5, 10];
+  let bestBase = 4;
+  let bestScore = 0;
+
+  for (const base of candidates) {
+    const onGrid = values.filter(v => v % base === 0).length;
+    const score = onGrid / values.length;
+    if (score > bestScore) { bestScore = score; bestBase = base; }
+  }
+
+  return { base: bestBase, confidence: Math.round(bestScore * 100) };
+}
 
 export function normalizeSpacing(rawSpacings) {
   const groups = {};

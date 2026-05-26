@@ -13,13 +13,13 @@
   "dependencies": {
     "@axe-core/playwright": "^4.11.3",
     "@clack/prompts": "^1.4.0",
-    "chroma-js": "^2.4.2",
+    "chroma-js": "^3.2.0",
     "color-namer": "^1.4.0",
-    "dotenv": "^16.4.5",
-    "playwright": "^1.43.1",
+    "dotenv": "^17.4.2",
+    "playwright": "^1.60.0",
     "purgecss": "^8.0.0"
   },
   "devDependencies": {
-    "stylelint": "^16.6.0"
+    "stylelint": "^17.12.0"
   }
 }

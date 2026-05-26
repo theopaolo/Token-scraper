@@ -117,7 +117,8 @@ export function buildCleanCSS(cleanTokens, aliasMap, sourceUrl) {
     const aliasComment = aliases?.length
       ? `  /* replaces: ${aliases.map(a => '--' + a.replace(/\./g, '-')).join(', ')} */\n`
       : '';
-    const line = `${aliasComment}  ${varName}: ${token.$value};`;
+    const formatComment = token.lch ? `  /* ${token.lch} | ${token.oklch} */\n` : '';
+    const line = `${aliasComment}${formatComment}  ${varName}: ${token.$value};`;
 
     if (path.startsWith('color.')) groups.color.push(line);
     else if (path.startsWith('typography.')) groups.typography.push(line);
@@ -149,7 +150,7 @@ export function buildCleanCSS(cleanTokens, aliasMap, sourceUrl) {
   return `:root {\n${sections.join('\n')}\n}\n`;
 }
 
-export function buildHealthReport(analysis, overview, sourceUrl) {
+export function buildHealthReport(analysis, overview, sourceUrl, { brandAssets, borders, components, spacingScale, colorTokens } = {}) {
   const { total, unique, duplicateCount, duplicationRatio, grade, groups } = analysis;
 
   let md = `# CSS Health Report
@@ -228,6 +229,113 @@ export function buildHealthReport(analysis, overview, sourceUrl) {
 
   }
 
+  // ── Brand assets ──
+  if (brandAssets) {
+    md += `## Brand Assets\n\n`;
+    if (brandAssets.logo) {
+      const l = brandAssets.logo;
+      md += `### Logo\n\n`;
+      md += `| Property | Value |\n|---|---|\n`;
+      md += `| Type | ${l.type} |\n`;
+      if (l.src) md += `| Source | ${l.src} |\n`;
+      md += `| Dimensions | ${l.width} x ${l.height}px |\n`;
+      if (l.alt) md += `| Alt text | ${l.alt} |\n`;
+      if (l.linkTo) md += `| Links to | ${l.linkTo} |\n`;
+      md += '\n';
+    }
+    if (brandAssets.favicons.length) {
+      md += `### Favicons & Meta Images\n\n`;
+      md += `| Type | URL | Sizes |\n|---|---|---|\n`;
+      md += brandAssets.favicons.map(f => `| ${f.rel} | ${f.href} | ${f.sizes || '-'} |`).join('\n');
+      md += '\n\n';
+    }
+  }
+
+  // ── Color formats (LCH/OKLCH) ──
+  if (colorTokens && Object.keys(colorTokens).length) {
+    md += `## Color Formats\n\n`;
+    md += `| Token | Hex | LCH | OKLCH |\n|---|---|---|---|\n`;
+    for (const [name, token] of Object.entries(colorTokens)) {
+      if (token.lch) {
+        md += `| \`${name}\` | \`${token.$value}\` | \`${token.lch}\` | \`${token.oklch}\` |\n`;
+      }
+    }
+    md += '\n';
+  }
+
+  // ── Spacing scale ──
+  if (spacingScale) {
+    md += `## Spacing Scale\n\n`;
+    md += `| Property | Value |\n|---|---|\n`;
+    md += `| Base unit | ${spacingScale.base}px |\n`;
+    md += `| Grid conformance | ${spacingScale.confidence}% |\n\n`;
+  }
+
+  // ── Borders ──
+  if (borders?.length) {
+    md += `## Border Combinations\n\n`;
+    md += `| Border | Count | Elements |\n|---|---|---|\n`;
+    md += borders.map(b => `| \`${b.width} ${b.style} ${b.color}\` | ${b.count} | ${b.elements.join(', ')} |`).join('\n');
+    md += '\n\n';
+  }
+
+  // ── Components ──
+  if (components) {
+    if (components.buttons.length) {
+      md += `## Button Variants (${components.buttons.length})\n\n`;
+      for (const btn of components.buttons) {
+        md += `### ${btn.label}\n\n`;
+        for (const [state, styles] of Object.entries(btn.states)) {
+          md += `**${state}:**\n`;
+          for (const [prop, val] of Object.entries(styles)) {
+            if (val) md += `- ${prop}: \`${val}\`\n`;
+          }
+          md += '\n';
+        }
+      }
+    }
+    if (components.inputs.length) {
+      md += `## Input Variants (${components.inputs.length})\n\n`;
+      for (const inp of components.inputs) {
+        md += `### ${inp.type}\n\n`;
+        for (const [state, styles] of Object.entries(inp.states)) {
+          md += `**${state}:**\n`;
+          for (const [prop, val] of Object.entries(styles)) {
+            if (val) md += `- ${prop}: \`${val}\`\n`;
+          }
+          md += '\n';
+        }
+      }
+    }
+    if (components.links.length) {
+      md += `## Link Variants (${components.links.length})\n\n`;
+      for (const link of components.links) {
+        md += `### ${link.text}\n\n`;
+        for (const [state, styles] of Object.entries(link.states)) {
+          md += `**${state}:**\n`;
+          for (const [prop, val] of Object.entries(styles)) {
+            if (val) md += `- ${prop}: \`${val}\`\n`;
+          }
+          md += '\n';
+        }
+      }
+    }
+  }
+
+  // ── Breakpoints ──
+  if (overview?.mediaQueries?.length) {
+    const breakpoints = overview.mediaQueries
+      .map(m => m.query.match(/min-width:\s*(\d+)px/)?.[1])
+      .filter(Boolean)
+      .map(Number)
+      .sort((a, b) => b - a);
+    if (breakpoints.length) {
+      md += `## Breakpoints\n\n`;
+      md += breakpoints.map(bp => `\`${bp}px\``).join(' -> ');
+      md += '\n\n';
+    }
+  }
+
   // ── Duplicate groups ──
   if (groups.length) {
     md += `## Duplicate Groups
@@ -246,14 +354,121 @@ ${groups.length} values are defined multiple times:\n\n`;
   return md;
 }
 
+export function structureComponents(snapshots) {
+  const components = { buttons: [], inputs: [], links: [] };
+
+  for (const snap of snapshots) {
+    const tag = snap.tag;
+    const cls = snap.states?.default?.['font-family'] ? '' : '';
+    const def = snap.states?.default || {};
+
+    if (tag === 'button' || tag === 'a' && def['cursor'] === 'pointer' || snap.role === 'button') {
+      const variant = {
+        label: snap.text || 'Button',
+        classes: snap.states?.default ? Object.keys(snap.states.default).length : 0,
+        states: {},
+      };
+      for (const [state, styles] of Object.entries(snap.states || {})) {
+        variant.states[state] = {
+          backgroundColor: styles['background-color'] || null,
+          color: styles['color'] || null,
+          padding: formatPadding(styles),
+          borderRadius: styles['border-radius'] || null,
+          border: formatBorder(styles),
+          boxShadow: styles['box-shadow'] || null,
+          outline: styles['outline-color'] && styles['outline-style'] !== 'none'
+            ? `${styles['outline-color']} ${styles['outline-style']} ${styles['outline-width']}`
+            : null,
+          fontSize: styles['font-size'] || null,
+          fontWeight: styles['font-weight'] || null,
+        };
+      }
+      components.buttons.push(variant);
+    }
+
+    else if (['input', 'select', 'textarea'].includes(tag)) {
+      const variant = {
+        type: snap.type || tag,
+        placeholder: snap.placeholder || null,
+        states: {},
+      };
+      for (const [state, styles] of Object.entries(snap.states || {})) {
+        variant.states[state] = {
+          backgroundColor: styles['background-color'] || null,
+          color: styles['color'] || null,
+          border: formatBorder(styles),
+          borderRadius: styles['border-radius'] || null,
+          padding: formatPadding(styles),
+          boxShadow: styles['box-shadow'] || null,
+          fontSize: styles['font-size'] || null,
+        };
+      }
+      components.inputs.push(variant);
+    }
+
+    else if (tag === 'a') {
+      const variant = {
+        text: snap.text || 'Link',
+        states: {},
+      };
+      for (const [state, styles] of Object.entries(snap.states || {})) {
+        variant.states[state] = {
+          color: styles['color'] || null,
+          textDecoration: styles['text-decoration-line'] || null,
+          fontWeight: styles['font-weight'] || null,
+        };
+      }
+      components.links.push(variant);
+    }
+  }
+
+  // Deduplicate buttons by visual signature (bg+color+padding)
+  components.buttons = deduplicateBySignature(components.buttons, b => {
+    const d = b.states.default || {};
+    return `${d.backgroundColor}|${d.color}|${d.padding}|${d.borderRadius}`;
+  });
+  components.links = deduplicateBySignature(components.links, l => {
+    const d = l.states.default || {};
+    return `${d.color}|${d.textDecoration}`;
+  });
+
+  return components;
+}
+
+function formatPadding(styles) {
+  const t = styles['padding-top'], r = styles['padding-right'];
+  const b = styles['padding-bottom'], l = styles['padding-left'];
+  if (!t && !r && !b && !l) return null;
+  if (t === b && r === l) return `${t} ${r}`;
+  return `${t || '0px'} ${r || '0px'} ${b || '0px'} ${l || '0px'}`;
+}
+
+function formatBorder(styles) {
+  const w = styles['border-top-width'];
+  const s = styles['border-top-style'];
+  const c = styles['border-top-color'];
+  if (!w || w === '0px' || s === 'none') return null;
+  return `${w} ${s} ${c}`;
+}
+
+function deduplicateBySignature(items, keyFn) {
+  const seen = new Set();
+  return items.filter(item => {
+    const key = keyFn(item);
+    if (seen.has(key)) return false;
+    seen.add(key);
+    return true;
+  });
+}
+
 export function writeCleanCSS(cleanTokens, aliasMap, sourceUrl, outputDir) {
   const path = `${outputDir}/tokens.clean.css`;
   writeFileSync(path, buildCleanCSS(cleanTokens, aliasMap, sourceUrl));
   return path;
 }
 
-export function writeHealthReport(analysis, overview, sourceUrl, outputDir) {
+export function writeHealthReport(analysis, overview, sourceUrl, outputDir, extras = {}) {
   const path = `${outputDir}/health-report.md`;
-  writeFileSync(path, buildHealthReport(analysis, overview, sourceUrl));
+  writeFileSync(path, buildHealthReport(analysis, overview, sourceUrl, extras));
   return path;
 }

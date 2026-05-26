@@ -6,13 +6,14 @@ import { mkdirSync, writeFileSync, readFileSync, existsSync, unlinkSync } from '
 import { execSync } from 'child_process';
 import { PurgeCSS } from 'purgecss';
 import AxeBuilder from '@axe-core/playwright';
-import { extractTokensFromPage, extractCSSOverview, mergePools } from './scraper/scrape-core.js';
+import { extractTokensFromPage, extractCSSOverview, detectFrameworks, discoverRoutes, extractBrandAssets, extractBorders, mergePools } from './scraper/scrape-core.js';
 import {
   clusterColors, nameColors, normalizeTypography,
-  normalizeSpacing, normalizeRadii, normalizeShadows, normalizeCssVars,
+  normalizeSpacing, normalizeRadii, normalizeShadows, normalizeCssVars, detectSpacingScale,
 } from './scraper/normalize.js';
-import { writeCSS, writeW3C, writeFigma, writeMarkdown, writeReport } from './scraper/output.js';
-import { analyzeTokens, deduplicateTokens, writeCleanCSS, writeHealthReport } from './scraper/analyze.js';
+import { writeCSS, writeW3C, writeFigma, writeMarkdown, writeStackReport, writeReport } from './scraper/output.js';
+import { analyzeTokens, deduplicateTokens, structureComponents, writeCleanCSS, writeHealthReport } from './scraper/analyze.js';
+import { extractComponents, writeComponentsJSON, writeComponentsBrief } from './scraper/components.js';
 import { loginInteractive, loginWithCredentials, hasSession } from './scraper/auth.js';
 import 'dotenv/config';
 
@@ -283,6 +284,7 @@ async function main() {
     options: [
       { value: 'visible', label: 'Page only',   hint: 'only visible elements + :root vars — clean, focused' },
       { value: 'full',    label: 'Full source',  hint: 'all stylesheets + all elements — broader, noisier' },
+      { value: 'crawl',   label: 'Auto-crawl',   hint: 'discover internal links and scrape them too' },
     ],
   });
   if (p.isCancel(scanMode)) { p.cancel('Cancelled.'); process.exit(0); }
@@ -315,6 +317,7 @@ async function main() {
       { value: 'figma',  label: 'Figma Tokens Studio',     hint: 'tokens-figma.json — for Tokens Studio plugin' },
       { value: 'md',     label: 'Design system reference',  hint: 'design-system.md — markdown doc' },
       { value: 'report', label: 'HTML visual report',      hint: 'report.html — interactive token gallery' },
+      { value: 'components', label: 'Component brief',       hint: 'components/ — inventory of UI patterns with token refs' },
     ],
     required: true,
     initialValues: ['clean', 'health'],
@@ -352,6 +355,32 @@ async function main() {
   const htmlContents = [];
   const overviews = [];
   const a11yResults = [];
+  let frameworkInfo = null;
+  let brandAssets = null;
+  let borders = [];
+
+  // Auto-crawl: discover routes from the first page
+  if (scanMode === 'crawl') {
+    s.message('Discovering routes...');
+    const discoveryPage = await context.newPage();
+    try {
+      const startUrl = routes[0]?.startsWith('http') ? routes[0] : baseUrl + (routes[0] || '/');
+      await discoveryPage.goto(startUrl, { waitUntil: 'networkidle', timeout: 30000 });
+      const discovered = await discoveryPage.evaluate(discoverRoutes, baseUrl);
+      const existing = new Set(routes);
+      const newRoutes = discovered.filter(r => !existing.has(r)).slice(0, 15);
+      if (newRoutes.length) {
+        routes.push(...newRoutes);
+        p.log.info(`Discovered ${newRoutes.length} routes: ${newRoutes.join(', ')}`);
+      } else {
+        p.log.info('No additional routes discovered');
+      }
+    } catch (err) {
+      p.log.warn(`Route discovery failed: ${err.message}`);
+    } finally {
+      await discoveryPage.close();
+    }
+  }
 
   for (const route of routes) {
     const fullUrl = route.startsWith('http') ? route : baseUrl + route;
@@ -378,12 +407,28 @@ async function main() {
       const pool = await page.evaluate(extractTokensFromPage, {
         selectors: DEFAULT_SELECTORS,
         routeMeta,
-        visibleOnly: scanMode === 'visible',
+        visibleOnly: scanMode !== 'full',
       });
       pools.push(pool);
 
       const overview = await page.evaluate(extractCSSOverview);
       overviews.push(overview);
+
+      if (!frameworkInfo) {
+        frameworkInfo = await page.evaluate(detectFrameworks);
+        if (frameworkInfo.detected.length) {
+          const top = frameworkInfo.detected.slice(0, 3).map(f => f.name).join(', ');
+          p.log.info(`Stack detected: ${top}`);
+        }
+
+        brandAssets = await page.evaluate(extractBrandAssets);
+        if (brandAssets?.logo) {
+          p.log.info(`Logo found: ${brandAssets.logo.type} (${brandAssets.logo.width}x${brandAssets.logo.height}px)`);
+        }
+      }
+
+      const pageBorders = await page.evaluate(extractBorders);
+      borders.push(...pageBorders);
 
       if (useA11y) {
         try {
@@ -426,6 +471,7 @@ async function main() {
   const clusters = clusterColors(merged.colors);
   const colorTokens = nameColors(clusters);
   const typographyTokens = normalizeTypography(merged);
+  const spacingScale = detectSpacingScale(merged.spacings);
   const spacingTokens = normalizeSpacing(merged.spacings);
   const radiiTokens = normalizeRadii(merged.radii);
   const shadowTokens = normalizeShadows(merged.shadows);
@@ -450,6 +496,22 @@ async function main() {
   const { clean: cleanTokens, aliasMap } = deduplicateTokens(flatTokens);
   const cleanCount = Object.keys(cleanTokens).length;
 
+  const components = structureComponents(merged.snapshots ?? []);
+
+  // Deduplicate borders across pages
+  const borderMap = {};
+  for (const b of borders) {
+    const key = `${b.width}|${b.style}|${b.color}`;
+    if (!borderMap[key]) borderMap[key] = { ...b, elements: [...b.elements] };
+    else {
+      borderMap[key].count += b.count;
+      for (const el of b.elements) {
+        if (!borderMap[key].elements.includes(el)) borderMap[key].elements.push(el);
+      }
+    }
+  }
+  const dedupedBorders = Object.values(borderMap).sort((a, b) => b.count - a.count);
+
   if (analysis.duplicateCount > 0) {
     p.log.info(`Health: ${analysis.grade.score} — ${analysis.duplicateCount} duplicates found (${analysis.duplicationRatio}%), ${cleanCount} unique tokens`);
   } else {
@@ -472,7 +534,9 @@ async function main() {
     writtenFiles.push(writeCleanCSS(cleanTokens, aliasMap, baseUrl, outputDir));
   }
   if (outputs.includes('health')) {
-    writtenFiles.push(writeHealthReport(analysis, mergedOverview, baseUrl, outputDir));
+    writtenFiles.push(writeHealthReport(analysis, mergedOverview, baseUrl, outputDir, {
+      brandAssets, borders: dedupedBorders, components, spacingScale, colorTokens,
+    }));
   }
   if (outputs.includes('w3c')) {
     writtenFiles.push(writeW3C(flatTokens, outputDir));
@@ -481,10 +545,26 @@ async function main() {
     writtenFiles.push(writeFigma(flatTokens, outputDir));
   }
   if (outputs.includes('md')) {
-    writtenFiles.push(writeMarkdown(flatTokens, baseUrl, routeLabels, outputDir));
+    writtenFiles.push(writeMarkdown(flatTokens, baseUrl, routeLabels, outputDir, { brandAssets, spacingScale }));
   }
   if (outputs.includes('report')) {
     writtenFiles.push(writeReport(flatTokens, merged.snapshots ?? [], baseUrl, routeLabels, outputDir));
+  }
+
+  // ── Component library ──────────────────────────────────────────────────────
+
+  if (outputs.includes('components') && (merged.snapshots ?? []).length) {
+    const componentInventory = extractComponents(merged.snapshots, cleanTokens);
+    const totalComponents = Object.values(componentInventory).reduce((s, v) => s + v.length, 0);
+
+    if (totalComponents > 0) {
+      writtenFiles.push(writeComponentsJSON(componentInventory, outputDir));
+      writtenFiles.push(writeComponentsBrief(componentInventory, baseUrl, outputDir));
+      const types = Object.entries(componentInventory).map(([t, v]) => `${v.length} ${t}`).join(', ');
+      p.log.info(`Components: ${types}`);
+    } else {
+      p.log.info('Components: no recognizable components found');
+    }
   }
 
   // ── Accessibility report ────────────────────────────────────────────────────
@@ -494,12 +574,12 @@ async function main() {
     writeFileSync(a11yPath, buildA11yReport(a11yResults, baseUrl));
     writtenFiles.push(a11yPath);
 
-    const totalViolations = a11yResults.reduce((sum, r) => sum + r.violations.length, 0);
-    const totalPasses = a11yResults.reduce((sum, r) => sum + r.passes.length, 0);
-    if (totalViolations > 0) {
-      p.log.warn(`Accessibility: ${totalViolations} violation(s) found across ${a11yResults.length} page(s)`);
+    const a11yViolations = a11yResults.reduce((sum, r) => sum + r.violations.length, 0);
+    const a11yPasses = a11yResults.reduce((sum, r) => sum + r.passes.length, 0);
+    if (a11yViolations > 0) {
+      p.log.warn(`Accessibility: ${a11yViolations} violation(s) found across ${a11yResults.length} page(s)`);
     } else {
-      p.log.success(`Accessibility: all ${totalPasses} checks passing`);
+      p.log.success(`Accessibility: all ${a11yPasses} checks passing`);
     }
   }
 
@@ -571,12 +651,83 @@ async function main() {
     }
   }
 
+  // ── Stack report (always written when frameworks detected) ──────────────────
+
+  if (frameworkInfo?.detected.length) {
+    const stackPath = writeStackReport(baseUrl, frameworkInfo, outputDir);
+    writtenFiles.push(stackPath);
+  }
+
+  // ── Index report ───────────────────────────────────────────────────────────
+
+  const date = new Date().toISOString().split('T')[0];
+  const host = baseUrl.replace('https://', '').replace('http://', '');
+
+  let idx = `# Extraction Summary\n`;
+  idx += `> ${host} — ${date}\n\n`;
+
+  idx += `**${totalTokens} tokens** extracted → **${cleanCount} unique** | Grade: **${analysis.grade.score}**\n\n`;
+
+  idx += `## At a Glance\n\n`;
+  idx += `| | |\n|---|---|\n`;
+  idx += `| Routes | ${routeLabels.join(', ')} |\n`;
+  idx += `| Scan mode | ${scanMode} |\n`;
+  if (frameworkInfo?.detected.length) {
+    idx += `| Stack | ${frameworkInfo.detected.map(f => f.name).join(', ')} |\n`;
+  }
+  if (brandAssets?.logo) {
+    idx += `| Logo | ${brandAssets.logo.type} (${brandAssets.logo.width}x${brandAssets.logo.height}px) |\n`;
+  }
+  if (spacingScale) {
+    idx += `| Spacing | ${spacingScale.base}px base (${spacingScale.confidence}% on-grid) |\n`;
+  }
+  if (components.buttons.length || components.inputs.length || components.links.length) {
+    idx += `| Components | ${components.buttons.length} button, ${components.inputs.length} input, ${components.links.length} link variants |\n`;
+  }
+  idx += `| Health | ${analysis.grade.score} — ${analysis.duplicateCount} duplicates (${analysis.duplicationRatio}%) |\n`;
+  if (a11yResults.length) {
+    const v = a11yResults.reduce((s, r) => s + r.violations.length, 0);
+    const pass = a11yResults.reduce((s, r) => s + r.passes.length, 0);
+    idx += `| A11y | ${v} violations / ${pass} passing |\n`;
+  }
+  idx += '\n';
+
+  idx += `## Files\n\n`;
+  const fileDescriptions = {
+    'tokens.css': 'Full token extraction',
+    'tokens.clean.css': 'Deduplicated clean tokens',
+    'tokens.json': 'W3C Design Token format',
+    'tokens-figma.json': 'Tokens Studio / Figma',
+    'design-system.md': 'Design system reference (logo, tokens, spacing)',
+    'health-report.md': 'CSS health analysis & duplicates',
+    'stack-report.md': 'Framework & library detection',
+    'a11y-report.md': 'Accessibility audit (axe-core)',
+    'report.html': 'Interactive visual report',
+    'tokens.raw.json': 'Raw extraction data',
+    'components.json': 'Component inventory with token refs',
+    'components.md': 'Component brief — what to build with which tokens',
+  };
+  for (const f of writtenFiles) {
+    const basename = f.split('/').pop();
+    const relPath = f.replace(outputDir + '/', './');
+    const desc = fileDescriptions[basename] || '';
+    idx += `- [${basename}](${relPath})${desc ? ` — ${desc}` : ''}\n`;
+  }
+  idx += '\n';
+
+  const idxPath = `${outputDir}/report.md`;
+  writeFileSync(idxPath, idx);
+  writtenFiles.push(idxPath);
+
   // ── Summary ────────────────────────────────────────────────────────────────
 
   p.note(
     [
       `Source:  ${baseUrl}`,
       `Routes:  ${routeLabels.join(', ')}`,
+      ...(frameworkInfo?.detected.length ? [
+        `Stack:   ${frameworkInfo.detected.map(f => `${f.name} (${Math.round(f.confidence * 100)}%)`).join(', ')}`,
+      ] : []),
       '',
       `Tokens:  ${totalTokens} extracted → ${cleanCount} unique`,
       `  Colors:      ${Object.keys(colorTokens).length}`,
@@ -586,9 +737,14 @@ async function main() {
       `  Shadows:     ${Object.keys(shadowTokens).length}`,
       `  CSS vars:    ${Object.keys(cssVarTokens).length}`,
       '',
+      ...(spacingScale ? [`Spacing: ${spacingScale.base}px base (${spacingScale.confidence}% on-grid)`] : []),
+      ...(brandAssets?.logo ? [`Logo:    ${brandAssets.logo.type} (${brandAssets.logo.width}x${brandAssets.logo.height}px)`] : []),
+      ...(components.buttons.length ? [`Components: ${components.buttons.length} button, ${components.inputs.length} input, ${components.links.length} link variants`] : []),
+      '',
       `Health:  ${analysis.grade.score} — ${analysis.grade.label}`,
       `  Duplicates:  ${analysis.duplicateCount} (${analysis.duplicationRatio}%)`,
       `  Groups:      ${analysis.groups.length} shared values`,
+      ...(dedupedBorders.length ? [`  Borders:     ${dedupedBorders.length} combinations`] : []),
       ...(mergedOverview ? [
         `  Media queries: ${mergedOverview.mediaQueries.length}`,
       ] : []),

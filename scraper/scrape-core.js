@@ -197,6 +197,10 @@ export function extractTokensFromPage({ selectors, routeMeta, visibleOnly = true
     'button', 'a[href]', 'input', 'select', 'textarea',
     '[role="button"]',
     '[class*="badge"]', '[class*="tag"]', '[class*="chip"]', '[class*="pill"]',
+    '[class*="card"]', '[class*="alert"]', '[class*="toast"]',
+    '[class*="modal"]', '[class*="dialog"]',
+    'nav', '[role="navigation"]',
+    '[role="alert"]', '[role="dialog"]', '[role="alertdialog"]',
   ];
 
   const seenSnapKeys = new Set();
@@ -256,6 +260,36 @@ export function extractTokensFromPage({ selectors, routeMeta, visibleOnly = true
         const text = getElementText(el);
         if (!text) continue;
 
+        // Capture clean outerHTML: strip framework noise
+        function cleanOuterHTML(el) {
+          const clone = el.cloneNode(true);
+          const frameworkAttrs = /^(data-v-|data-react|data-radix|_ngcontent|ng-|data-svelte|data-testid)/;
+          const frameworkClasses = /^(sc-|css-|js-|__s|svelte-|ng-|v-|_|tw-)/;
+
+          function cleanNode(node) {
+            if (node.nodeType !== 1) return;
+            const toRemove = [];
+            for (const attr of node.attributes) {
+              if (frameworkAttrs.test(attr.name)) toRemove.push(attr.name);
+            }
+            for (const name of toRemove) node.removeAttribute(name);
+            if (node.hasAttribute('style')) node.removeAttribute('style');
+
+            if (node.classList.length) {
+              const kept = [...node.classList].filter(c => !frameworkClasses.test(c) && c.length > 1);
+              if (kept.length) node.setAttribute('class', kept.join(' '));
+              else node.removeAttribute('class');
+            }
+            for (const child of node.children) cleanNode(child);
+          }
+          cleanNode(clone);
+
+          return clone.outerHTML
+            .replace(/\s{2,}/g, ' ')
+            .replace(/> </g, '>\n<')
+            .trim();
+        }
+
         pool.snapshots.push({
           tag,
           text,
@@ -265,6 +299,7 @@ export function extractTokensFromPage({ selectors, routeMeta, visibleOnly = true
           route:       routeMeta.path,
           routeLabel:  routeMeta.label,
           states:      stateStyles,
+          html:        cleanOuterHTML(el),
         });
       }
     }
@@ -399,6 +434,225 @@ export function extractCSSOverview() {
       .sort((a, b) => b[1] - a[1])
       .map(([query, count]) => ({ query, count })),
   };
+}
+
+/**
+ * Detects CSS frameworks and component libraries by scanning
+ * class names, CSS variable prefixes, and data attributes.
+ * Runs inside the browser via page.evaluate().
+ */
+export function detectFrameworks() {
+  const signals = {};
+
+  const allClasses = new Set();
+  for (const el of document.querySelectorAll('[class]')) {
+    for (const c of el.classList) allClasses.add(c);
+  }
+  const classStr = [...allClasses].join(' ');
+
+  const varPrefixes = {};
+  for (const sheet of document.styleSheets) {
+    try {
+      for (const rule of sheet.cssRules) {
+        if (!rule.style) continue;
+        for (const prop of rule.style) {
+          if (prop.startsWith('--')) {
+            const prefix = prop.match(/^--([a-z]+)-/)?.[1];
+            if (prefix) varPrefixes[prefix] = (varPrefixes[prefix] || 0) + 1;
+          }
+        }
+      }
+    } catch {}
+  }
+
+  const dataAttrs = new Set();
+  for (const el of document.querySelectorAll('*')) {
+    for (const attr of el.attributes) {
+      if (attr.name.startsWith('data-')) dataAttrs.add(attr.name);
+    }
+  }
+
+  // Tailwind
+  const twClasses = [...allClasses].filter(c => c.match(/^(flex|grid|p-|m-|px-|py-|mx-|my-|text-|bg-|border-|rounded-|shadow-|w-|h-|gap-|space-|min-|max-)/));
+  if (twClasses.length > 10 || (varPrefixes.tw && varPrefixes.tw > 5)) {
+    signals.tailwind = { confidence: Math.min(twClasses.length / 20, 1), evidence: `${twClasses.length} utility classes, ${varPrefixes.tw || 0} --tw- vars` };
+  }
+
+  // Bootstrap
+  const bsClasses = [...allClasses].filter(c => c.match(/^(btn|col-|row|container|navbar|modal|card|alert|badge|dropdown|nav-|form-)/));
+  if (bsClasses.length > 5 || varPrefixes.bs > 3) {
+    signals.bootstrap = { confidence: Math.min(bsClasses.length / 15, 1), evidence: `${bsClasses.length} BS classes, ${varPrefixes.bs || 0} --bs- vars` };
+  }
+
+  // Vue (Oruga, Vuetify, PrimeVue, Quasar)
+  if ([...dataAttrs].some(a => a.match(/^data-v-/))) {
+    signals.vue = { confidence: 0.9, evidence: 'data-v-* scoped attributes' };
+  }
+  if (varPrefixes.oruga) signals.oruga = { confidence: 0.8, evidence: `${varPrefixes.oruga} --oruga- vars` };
+  if (classStr.includes('v-btn') || classStr.includes('v-card')) signals.vuetify = { confidence: 0.8, evidence: 'v-btn/v-card classes' };
+  if (classStr.includes('p-button') || classStr.includes('p-card')) signals.primevue = { confidence: 0.8, evidence: 'p-button/p-card classes' };
+  if (classStr.includes('q-btn') || classStr.includes('q-page')) signals.quasar = { confidence: 0.8, evidence: 'q-btn/q-page classes' };
+
+  // React signals
+  if ([...dataAttrs].some(a => a === 'data-reactroot' || a === 'data-reactid')) {
+    signals.react = { confidence: 0.9, evidence: 'data-reactroot attribute' };
+  }
+  if (document.querySelector('#__next')) signals.nextjs = { confidence: 0.9, evidence: '#__next root' };
+  if (classStr.match(/^(chakra-|css-)/m)) signals.chakra = { confidence: 0.7, evidence: 'chakra- class prefix' };
+  if ([...dataAttrs].some(a => a.startsWith('data-radix'))) signals.radix = { confidence: 0.8, evidence: 'data-radix-* attributes' };
+  if (varPrefixes.mantine) signals.mantine = { confidence: 0.8, evidence: `${varPrefixes.mantine} --mantine- vars` };
+
+  // Svelte
+  if ([...allClasses].some(c => c.match(/^s-[a-zA-Z0-9_-]+$/)) || [...dataAttrs].some(a => a.match(/^data-svelte/))) {
+    signals.svelte = { confidence: 0.7, evidence: 'svelte scoped classes or data-svelte attributes' };
+  }
+  if (document.querySelector('#svelte') || document.querySelector('[data-sveltekit]')) {
+    signals.sveltekit = { confidence: 0.9, evidence: 'SvelteKit markers' };
+  }
+
+  // Angular
+  if ([...dataAttrs].some(a => a.match(/^_ngcontent/) || a.match(/^ng-/)) || classStr.includes('ng-')) {
+    signals.angular = { confidence: 0.8, evidence: '_ngcontent/ng- attributes' };
+  }
+  if (varPrefixes.mat) signals.angular_material = { confidence: 0.8, evidence: `${varPrefixes.mat} --mat- vars` };
+
+  // Bulma
+  const bulmaClasses = [...allClasses].filter(c => c.match(/^(is-|has-|column|columns|hero|level|tile|navbar)/));
+  if (bulmaClasses.length > 5) {
+    signals.bulma = { confidence: Math.min(bulmaClasses.length / 10, 1), evidence: `${bulmaClasses.length} Bulma classes` };
+  }
+
+  // Sort by confidence
+  const detected = Object.entries(signals)
+    .sort((a, b) => b[1].confidence - a[1].confidence)
+    .map(([name, info]) => ({ name, ...info }));
+
+  return { detected, varPrefixes };
+}
+
+/**
+ * Extracts logo and favicon/meta images from the page.
+ * Runs inside the browser via page.evaluate().
+ */
+export function extractBrandAssets() {
+  const assets = { logo: null, favicons: [] };
+
+  // Logo: look for header/nav img or SVG with "logo" in class/id/alt/src
+  const logoSelectors = [
+    'header img[class*="logo" i]', 'header img[id*="logo" i]', 'header img[alt*="logo" i]',
+    'nav img[class*="logo" i]', 'nav img[id*="logo" i]', 'nav img[alt*="logo" i]',
+    'header svg', 'nav svg',
+    'a[class*="logo" i] img', 'a[class*="logo" i] svg',
+    'img[class*="logo" i]', 'img[id*="logo" i]', 'img[alt*="logo" i]', 'img[src*="logo" i]',
+    '[class*="logo" i] img', '[class*="logo" i] svg',
+  ];
+
+  for (const sel of logoSelectors) {
+    try {
+      const el = document.querySelector(sel);
+      if (!el) continue;
+      const rect = el.getBoundingClientRect();
+      if (rect.width < 20 || rect.height < 10) continue;
+
+      const isSvg = el.tagName === 'svg' || el.tagName === 'SVG';
+      const src = isSvg ? null : (el.src || el.currentSrc || null);
+      const parentLink = el.closest('a');
+
+      assets.logo = {
+        type: isSvg ? 'svg' : 'img',
+        src,
+        width: Math.round(rect.width * 100) / 100,
+        height: Math.round(rect.height * 100) / 100,
+        alt: el.getAttribute('alt') || null,
+        linkTo: parentLink?.href || null,
+      };
+      break;
+    } catch {}
+  }
+
+  // Favicons and meta images
+  const iconLinks = document.querySelectorAll(
+    'link[rel="icon"], link[rel="shortcut icon"], link[rel="apple-touch-icon"], link[rel="mask-icon"]'
+  );
+  for (const link of iconLinks) {
+    assets.favicons.push({
+      rel: link.rel,
+      href: link.href,
+      sizes: link.getAttribute('sizes') || null,
+      type: link.getAttribute('type') || null,
+    });
+  }
+
+  // og:image
+  const ogImage = document.querySelector('meta[property="og:image"]');
+  if (ogImage?.content) {
+    assets.favicons.push({ rel: 'og:image', href: ogImage.content, sizes: null, type: null });
+  }
+
+  // favicon.ico fallback
+  if (!assets.favicons.some(f => f.href?.includes('favicon'))) {
+    assets.favicons.push({ rel: 'favicon', href: new URL('/favicon.ico', location.origin).href, sizes: null, type: null });
+  }
+
+  return assets;
+}
+
+/**
+ * Extracts border combinations from visible elements.
+ * Runs inside the browser via page.evaluate().
+ */
+export function extractBorders() {
+  const combos = {};
+
+  for (const el of document.querySelectorAll('*')) {
+    const style = getComputedStyle(el);
+    const rect = el.getBoundingClientRect();
+    if (rect.width === 0 && rect.height === 0) continue;
+    if (style.display === 'none' || style.visibility === 'hidden') continue;
+
+    const sides = ['Top', 'Right', 'Bottom', 'Left'];
+    for (const side of sides) {
+      const width = style.getPropertyValue(`border-${side.toLowerCase()}-width`);
+      const bStyle = style.getPropertyValue(`border-${side.toLowerCase()}-style`);
+      const color = style.getPropertyValue(`border-${side.toLowerCase()}-color`);
+
+      if (!width || width === '0px' || bStyle === 'none' || !color || color === 'rgba(0, 0, 0, 0)') continue;
+
+      const key = `${width}|${bStyle}|${color}`;
+      if (!combos[key]) {
+        combos[key] = { width, style: bStyle, color, count: 0, elements: new Set() };
+      }
+      combos[key].count++;
+      if (combos[key].elements.size < 5) {
+        const tag = el.tagName.toLowerCase();
+        const role = el.getAttribute('role');
+        combos[key].elements.add(role || tag);
+      }
+    }
+  }
+
+  return Object.values(combos)
+    .filter(c => c.count >= 2)
+    .sort((a, b) => b.count - a.count)
+    .map(c => ({ ...c, elements: [...c.elements] }));
+}
+
+/**
+ * Discovers internal links on the page for auto-crawl.
+ * Runs inside the browser via page.evaluate().
+ */
+export function discoverRoutes(baseOrigin) {
+  const links = new Set();
+  for (const a of document.querySelectorAll('a[href]')) {
+    try {
+      const url = new URL(a.href, document.location.origin);
+      if (url.origin !== baseOrigin) continue;
+      if (url.hash && url.pathname === document.location.pathname) continue;
+      if (url.pathname.match(/\.(png|jpg|jpeg|gif|svg|pdf|zip|css|js|ico|woff|woff2|ttf|eot)$/i)) continue;
+      links.add(url.pathname);
+    } catch {}
+  }
+  return [...links].sort();
 }
 
 export function mergePools(pools) {
